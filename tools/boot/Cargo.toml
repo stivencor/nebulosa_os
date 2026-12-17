@@ -1,0 +1,10 @@
+[package]
+name = "boot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Host-side image builder from the bootloader crate (same version family as
+# the kernel's bootloader_api).
+bootloader = "0.11"

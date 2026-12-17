@@ -10,18 +10,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Kernel needs nightly (x86_64 crate: abi_x86_interrupt); pinned by date.
+      - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.1"
+          toolchain: "nightly-2026-12-16"
           targets: "x86_64-unknown-none,aarch64-unknown-none"
-          components: "rustfmt,clippy"
+          components: "rustfmt,clippy,llvm-tools,rust-src"
       - name: Format
         run: cargo fmt --all -- --check
-      - name: Clippy (x86_64)
-        run: cargo clippy --workspace --target x86_64-unknown-none -- -D warnings
-      - name: Clippy (AArch64)
-        run: cargo clippy --workspace --target aarch64-unknown-none -- -D warnings
-      - name: Check (x86_64)
-        run: cargo check --workspace --target x86_64-unknown-none
-      - name: Check (AArch64)
-        run: cargo check --workspace --target aarch64-unknown-none
+      - name: Clippy kernel+hal (x86_64)
+        run: cargo clippy -p nebulosa-kernel -p nebulosa-hal --target x86_64-unknown-none -- -D warnings
+      - name: Clippy kernel+hal (AArch64)
+        run: cargo clippy -p nebulosa-kernel -p nebulosa-hal --target aarch64-unknown-none -- -D warnings
+      - name: Clippy host tools (boot)
+        run: cargo clippy -p boot -- -D warnings
+      - name: Check kernel+hal (x86_64)
+        run: cargo check -p nebulosa-kernel -p nebulosa-hal --target x86_64-unknown-none
+      - name: Check kernel+hal (AArch64)
+        run: cargo check -p nebulosa-kernel -p nebulosa-hal --target aarch64-unknown-none
+      - name: Check host tools (boot)
+        run: cargo check -p boot
