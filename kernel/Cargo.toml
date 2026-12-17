@@ -6,10 +6,10 @@ license.workspace = true
 
 [dependencies]
 nebulosa-hal = { path = "../hal" }
-
-# Boot path: Limine (ADR-0002). x86_64-only pieces (port I/O for the QEMU
-# spike harness) are cfg-gated; AArch64 boot lands with NBL-7.
-[target.'cfg(target_arch = "x86_64")'.dependencies]
+# Boot path: Limine (ADR-0002), arch-agnostic protocol.
 limine = "0.6"
+
+# x86_64-only pieces (port I/O for the QEMU spike harness).
+[target.'cfg(target_arch = "x86_64")'.dependencies]
 uart_16550 = "0.8"
 x86_64 = "0.15"

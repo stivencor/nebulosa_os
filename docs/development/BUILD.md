@@ -56,6 +56,17 @@ El harness construye la ISO híbrida (BIOS+UEFI) en `target/limine/nebulosa.iso`
 
 Resultado (2026-12-17, con `hal::BootInfo` de NBL-4): `LIMINE SPIKE OK` — banner por serie, hhdm offset `0xffff800000000000`, 34 regiones (usable `0xcdff000` bytes), framebuffer 1280×800 bpp=32 fmt=Rgb.
 
+### Vía AArch64 (NBL-7, verificado)
+
+```powershell
+cargo build -p nebulosa-kernel --target aarch64-unknown-none --config "target.aarch64-unknown-none.rustflags=['-C','code-model=small','-C','relocation-model=static','-C','link-arg=-Tkernel/linker.ld']"
+cargo run -p boot --bin mkiso -- aarch64 target/aarch64-unknown-none/debug/nebulosa-kernel
+```
+
+El harness crea la ISO con `BOOTAA64.EFI`, arranca `qemu-system-aarch64 -M virt -cpu cortex-a57` con AAVMF y hace polling del log (timeout 120 s) — sin isa-debug-exit en ARM, la salida del kernel es por **semihosting QEMU** enrutada a `target/limine/semihosting.log` (chardev) y la salida es determinista vía `SYS_EXIT`.
+
+Resultado (2026-12-17): `LIMINE aarch64 SPIKE OK` — banner, hhdm offset `0xffff000000000000` (el HHDM de aarch64 difiere del de x86_64), 25 regiones (usable `0xe1a0000` bytes). El framebuffer es `None` en `virt` sin display device (honesto, no un fallo). La PL011 real (MMIO) requiere page tables propias del kernel — Fase 3+; el spike usa semihosting precisamente porque el HHDM de Limine solo mapea RAM (verificado con `-d int`: Data Abort en el acceso MMIO directo).
+
 > Nota: la variante `boot-bootloader` (crate rust-osdev) se **eliminó** al aterrizar NBL-4, según lo previsto en ADR-0002; su evidencia vive en el historial de git (PR #2) y en el ADR.
 
 Si `cargo` no está en el `PATH` de una shell antigua, reinicia la terminal tras instalar rustup o usa `%USERPROFILE%\.cargo\bin\cargo.exe`.

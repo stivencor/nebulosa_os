@@ -19,3 +19,6 @@ Versionado: [SemVer](https://semver.org/lang/es/) — ver `project/RELEASE_POLIC
 - Fase 2 (NBL-4): `hal::boot::BootInfo` propio (memoria, framebuffer, HHDM)
   con tests en host y glue Limine→BootInfo verificado en QEMU; variante
   `boot-bootloader` eliminada según ADR-0002.
+- Fase 2 (NBL-7): boot AArch64 verificado en QEMU (`virt` + AAVMF + Limine
+  BOOTAA64.EFI), misma `hal::BootInfo`; consola de spike por semihosting y
+  salida determinista (la PL011 real requiere page tables propias, Fase 3+).
