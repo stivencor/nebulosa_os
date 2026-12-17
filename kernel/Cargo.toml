@@ -1,0 +1,8 @@
+[package]
+name = "nebulosa-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# nebulosa-hal se enlaza en Fase 2, con su primer trait real (BootInfo).

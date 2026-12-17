@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
+          targets: "x86_64-unknown-none,aarch64-unknown-none"
+          components: "rustfmt,clippy"
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy (x86_64)
+        run: cargo clippy --workspace --target x86_64-unknown-none -- -D warnings
+      - name: Clippy (AArch64)
+        run: cargo clippy --workspace --target aarch64-unknown-none -- -D warnings
+      - name: Check (x86_64)
+        run: cargo check --workspace --target x86_64-unknown-none
+      - name: Check (AArch64)
+        run: cargo check --workspace --target aarch64-unknown-none

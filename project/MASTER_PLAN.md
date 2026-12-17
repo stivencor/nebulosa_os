@@ -29,8 +29,8 @@ Fuera de alcance permanente: usar otro kernel como base; ejecutar el kernel sobr
 | GitHub CLI | **`gh` ausente** (ni en `PATH` ni en rutas habituales) | Instalar (requiere autorización, §4) |
 | GitHub repo | `stivencor/nebulosa_os` **existe y es privado** (API sin auth = 404; repo inexistente de control = error 128). Repo local inicializado y primer push verificado: commit `f62117a` en `main` y `develop` | OK (credenciales HTTPS almacenadas funcionan para push) |
 | Jira | Sitio `jamescordoba.atlassian.net`, acceso **read-write**. Único proyecto: `KAN` ("Software Developer"). **No existe proyecto Nebulosa OS.** El MCP de Atlassian **no expone** operaciones para crear proyectos ni boards (`discover` sin resultados; catálogo sin `createJiraProject`) | Crear proyecto+board desde la UI de Jira (acción de administrador) o decidir alternativa (§4) |
-| Rust | **Ausente**: sin `rustc`/`cargo`/`rustup` en `PATH` ni en `~/.cargo/bin` | Instalar rustup (Fase 1, requiere autorización) |
-| QEMU | **Ausente** (`qemu-system-x86_64`/`aarch64` no encontrados) | Instalar (Fase 1, requiere autorización) |
+| Rust | **Instalado y verificado (2026-12-17):** `rustc 1.100.1`, rustup 1.29.3; targets `*-unknown-none`/`*-unknown-uefi` en x86_64 y AArch64. Fijado en `rust-toolchain.toml` | OK — Fase 1 en curso |
+| QEMU | **Ausente** en la auditoría inicial (`qemu-system-x86_64`/`aarch64` no encontrados). Instalación vía winget autorizada por el usuario y en curso al cierre de esta actualización; sin verificar hasta ejecutar `--version` | Verificar tras la instalación |
 | Host | Windows, `AMD64` | QEMU x86_64 nativo; AArch64 vía emulación |
 
 **Conclusión:** la planificación puede aprobarse y versionarse ya; la compilación y el boot dependen de instalar el toolchain. No se ha instalado nada (política §13 del prompt maestro: autorización previa para software global).

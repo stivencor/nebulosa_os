@@ -1,0 +1,12 @@
+# Toolchain fijado (ADR-0008). Verificado en el host de desarrollo el 2026-12-17:
+# rustc 1.100.1 (20ddd0171 2026-11-25), rustup 1.29.3, host x86_64-pc-windows-msvc.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy", "llvm-tools"]
+targets = [
+    "x86_64-unknown-none",
+    "aarch64-unknown-none",
+    "x86_64-unknown-uefi",
+    "aarch64-unknown-uefi",
+]
+profile = "minimal"
