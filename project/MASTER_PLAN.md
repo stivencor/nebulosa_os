@@ -26,11 +26,11 @@ Fuera de alcance permanente: usar otro kernel como base; ejecutar el kernel sobr
 | ECC | Instalado: **329 skills**, 19 agentes, 105 comandos en `~/.config/opencode/`; skills de Rust/Jira/GitHub/ADR verificadas y cargadas | Usar según tarea (§5) |
 | MCP | `atlassian`, `browse`, `context7`, `playwright`, `rea` → **connected** (`opencode-cli mcp list`) | — |
 | Git | `git 2.53.0.windows.3`; identidad `stivencor` configurada | OK |
-| GitHub CLI | **`gh` ausente** (ni en `PATH` ni en rutas habituales) | Instalar (requiere autorización, §4) |
+| GitHub CLI | **Instalado (2026-12-17):** `gh 2.108.0` en `C:\Program Files\GitHub CLI` (sin `PATH` de sesión, sin login) | Autenticar vía `gh auth login` (acción del usuario, NBL-5) |
 | GitHub repo | `stivencor/nebulosa_os` **existe y es privado** (API sin auth = 404; repo inexistente de control = error 128). Repo local inicializado y primer push verificado: commit `f62117a` en `main` y `develop` | OK (credenciales HTTPS almacenadas funcionan para push) |
-| Jira | Sitio `jamescordoba.atlassian.net`, acceso **read-write**. Único proyecto: `KAN` ("Software Developer"). **No existe proyecto Nebulosa OS.** El MCP de Atlassian **no expone** operaciones para crear proyectos ni boards (`discover` sin resultados; catálogo sin `createJiraProject`) | Crear proyecto+board desde la UI de Jira (acción de administrador) o decidir alternativa (§4) |
-| Rust | **Ausente**: sin `rustc`/`cargo`/`rustup` en `PATH` ni en `~/.cargo/bin` | Instalar rustup (Fase 1, requiere autorización) |
-| QEMU | **Ausente** (`qemu-system-x86_64`/`aarch64` no encontrados) | Instalar (Fase 1, requiere autorización) |
+| Jira | Sitio `jamescordoba.atlassian.net`, acceso **read-write**. **Proyecto Nebulosa OS creado por el usuario (2026-12-17): `NBL` — "Nebulosa_os", next-gen.** Épicas NBL-1/NBL-2 y 7 tareas del Sprint 1 creadas con dependencias y evidencia vía MCP. Tipos disponibles: Epic, Subtask, Tarea, Historia, Feature, Error | OK — gestionar tareas en Jira |
+| Rust | **Instalado y verificado (2026-12-17):** `rustc 1.100.1`, rustup 1.29.3; targets `*-unknown-none`/`*-unknown-uefi` en x86_64 y AArch64. Fijado en `rust-toolchain.toml` | OK — Fase 1 en curso |
+| QEMU | **Instalado y verificado (2026-12-17):** 11.1.0 vía winget; `qemu-system-x86_64` y `qemu-system-aarch64` responden `--version` | OK — firmware OVMF/AAVMF pendiente (NBL-8) |
 | Host | Windows, `AMD64` | QEMU x86_64 nativo; AArch64 vía emulación |
 
 **Conclusión:** la planificación puede aprobarse y versionarse ya; la compilación y el boot dependen de instalar el toolchain. No se ha instalado nada (política §13 del prompt maestro: autorización previa para software global).
