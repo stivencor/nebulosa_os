@@ -1,24 +1,35 @@
 # Guía de build — Nebulosa OS
 
-**Verificado el 2026-12-17 en el host de desarrollo** (Windows, `x86_64-pc-windows-msvc`):
+**Verificado el 2026-12-17 en el host de desarrollo** (Windows, host `x86_64-pc-windows-gnu`):
 
-- `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo` y `rustup 1.29.3`.
-- Toolchain fijado en `rust-toolchain.toml` (canal `1.100.1`, componentes `rustfmt`, `clippy`, `llvm-tools`).
-- Targets instalados: `x86_64-unknown-none`, `aarch64-unknown-none`, `x86_64-unknown-uefi`, `aarch64-unknown-uefi`.
-
-> Nota: rustup se instaló sin las prerequisites MSVC; para los targets bare-metal `*-unknown-none` no hacen falta. Los binarios de host (`tools/`) pueden requerirlas si enlazan código MSVC — se documentará si aparece el caso.
+- Toolchain: `nightly-2026-12-16` (pin por fecha — ver ADR-0008), componentes `rustfmt`/`clippy`/`llvm-tools`, targets `x86_64-unknown-none`, `aarch64-unknown-none`, `x86_64-unknown-uefi`, `aarch64-unknown-uefi`.
+- Host windows-gnu + binutils GNU (WinLibs) en el PATH para `as.exe`/`dlltool` (necesarios por raw-dylib de `getrandom` en crates de host como `bootloader`).
+- Motivo del nightly: el crate `x86_64` (usado por `bootloader_api`/`uart_16550`) requiere `feature(abi_x86_interrupt)`; Fase 4 lo necesita igualmente.
 
 ## Comandos verificados (desde la raíz del repo)
 
 ```powershell
 cargo fmt --all -- --check
-cargo clippy --workspace --target x86_64-unknown-none -- -D warnings
-cargo clippy --workspace --target aarch64-unknown-none -- -D warnings
-cargo check --workspace --target x86_64-unknown-none
-cargo check --workspace --target aarch64-unknown-none
+cargo clippy -p nebulosa-kernel -p nebulosa-hal --target x86_64-unknown-none -- -D warnings
+cargo clippy -p nebulosa-kernel -p nebulosa-hal --target aarch64-unknown-none -- -D warnings
+cargo clippy -p boot -- -D warnings
+cargo check -p nebulosa-kernel -p nebulosa-hal --target x86_64-unknown-none
+cargo check -p nebulosa-kernel -p nebulosa-hal --target aarch64-unknown-none
+cargo check -p boot
 ```
 
-Resultado (2026-12-17): todos con exit 0. Nivel de evidencia: **compilado**, no boot (QEMU pendiente de verificar, ver abajo).
+Resultado (2026-12-17): todos con exit 0. Nivel de evidencia: **compilado**.
+
+> Nota: `--workspace` con `--target <bare-metal>` rompería `tools/boot` (crate de host con `std`); usar siempre `-p` por crate como arriba.
+
+## Boot spike x86_64 (NBL-9, verificado)
+
+```powershell
+cargo build -p nebulosa-kernel --target x86_64-unknown-none
+cargo run -p boot -- target/x86_64-unknown-none/debug/nebulosa-kernel
+```
+
+El harness (`tools/boot`) construye `target/boot/uefi.img` con `UefiBoot`, arranca QEMU con OVMF y aserta: banner `Nebulosa OS x86_64 boot OK` en el log de serie + exit code 0x10 de QEMU → imprime `BOOT SPIKE OK`.
 
 Si `cargo` no está en el `PATH` de una shell antigua, reinicia la terminal tras instalar rustup o usa `%USERPROFILE%\.cargo\bin\cargo.exe`.
 

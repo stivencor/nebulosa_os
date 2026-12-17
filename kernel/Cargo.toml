@@ -5,4 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-# nebulosa-hal se enlaza en Fase 2, con su primer trait real (BootInfo).
+# Boot spike (NBL-9): pinned to the versions of the official bootloader
+# basic example (verified 2026-12-17). hal integration lands in Fase 3.
+bootloader_api = "0.11"
+uart_16550 = "0.8"
+x86_64 = "0.15"

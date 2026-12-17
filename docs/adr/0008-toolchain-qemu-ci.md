@@ -1,20 +1,20 @@
 # ADR-0008: Toolchain fijado, QEMU y CI por arquitectura
 
 **Fecha**: 2026-12-17
-**Estado**: propuesto
+**Estado**: aceptado (verificado en el host durante el spike NBL-9; evidencia en `docs/development/BUILD.md`)
 **Decisores**: Arquitecto del sistema, QA Engineer
 
 ## Contexto
 
-La auditoría Fase 0 confirma: **sin Rust, sin QEMU y sin `gh` instalados** en el host de desarrollo (solo `winget` disponible). Hay que fijar cómo se instala, qué versiones, y cómo se prueba sin hardware real en v1. No se fijan números de versión hasta tener el toolchain instalado y verificado (nada de inventar versiones en docs).
+La auditoría Fase 0 confirmó host sin Rust/QEMU/`gh`. Tras instalar el toolchain (autorizado), el spike NBL-9 reveló dos hechos verificados: (1) el crate `x86_64` usado por `bootloader_api`/`uart_16550` requiere `feature(abi_x86_interrupt)` — nightly; Fase 4 (IDT/excepciones) también lo necesita; (2) el host Windows sin Visual Studio Build Tools no tiene `link.exe` (MSVC) y la ruta windows-gnu carece de `as.exe` para `dlltool` (raw-dylib). QEMU 11.1.0, OVMF/AAVMF (edk2-stable202611-r1) y `gh 2.108.0` quedaron verificados.
 
 ## Decisión
 
-- **Instalación por el usuario** (requiere su autorización por ser software global): rustup (usuario, sin admin), QEMU y GitHub CLI vía `winget` cuando aplique.
-- **`rust-toolchain.toml`** en la raíz fijando canal exacto + componentes (`rustfmt`, `clippy`, `llvm-tools`) y targets: kernel `x86_64-unknown-none`, `aarch64-unknown-none`; bootloader `x86_64-unknown-uefi`, `aarch64-unknown-uefi`.
-- **QEMU como entorno de ejecución único v1**: x86_64 `q35` + OVMF; AArch64 `virt` + AAVMF. Firmware con versión fijada y checksum en `tools/qemu/`.
-- **CI GitHub Actions** (Fase 1): fmt, clippy `-D warnings`, tests host, `cargo check` cruzado ambos targets, smoke QEMU x86_64 (AArch64 al existir imagen), `cargo audit` programado.
-- Todo comando de build/test se documenta en `docs/development/BUILD.md` **después** de ejecutarlo; hasta entonces la doc dice explícitamente que no está verificado.
+- **Toolchain nightly pinneado por fecha** (`nightly-2026-12-16`) para **todo el workspace**, con componente `llvm-tools` y targets `*-unknown-none` + `*-unknown-uefi` de x86_64 y AArch64. Sin canal flotante: builds reproducibles.
+- **Host `x86_64-pc-windows-msvc`** + Visual Studio Build Tools (carga de trabajo VC++): la ruta estándar y probada en Windows para Rust OS. El intento intermedio con host `x86_64-pc-windows-gnu` se descartó con evidencia: (1) el build system interno del crate `bootloader` falla al enlazar cuando la ruta del usuario contiene espacios ("Kelly Tatiana") con el linker GCC; (2) `dlltool`/raw-dylib de `getrandom` requiere `as.exe` no incluido en el self-contained de rustup (se instaló WinLibs para binutils GNU, que queda disponible para utilidades). El kernel y los targets bare-metal no dependen del ABI del host.
+- **QEMU 11.1.0** como entorno de ejecución único v1: x86_64 `q35`+OVMF, AArch64 `virt`+AAVMF. Firmware de rust-osdev/ovmf-prebuilt `edk2-stable202611-r1` descargado con SHA256 fijado (`B8D88DF5…2354`) a `build/firmware/` (gitignoreado, nunca versionado).
+- **CI GitHub Actions**: runners ubuntu con el mismo pin nightly; fmt + clippy `-D warnings` + check por crate (`-p nebulosa-kernel -p nebulosa-hal` para targets bare-metal, `-p boot` para las tools de host — `--workspace` con `--target` rompería las tools host). `cargo audit` programado (pendiente de añadir).
+- Los comandos verificados viven en `docs/development/BUILD.md`.
 
 ## Alternativas consideradas
 
