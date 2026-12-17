@@ -22,8 +22,14 @@ Resultado (2026-12-17): todos con exit 0. Nivel de evidencia: **compilado**, no 
 
 Si `cargo` no está en el `PATH` de una shell antigua, reinicia la terminal tras instalar rustup o usa `%USERPROFILE%\.cargo\bin\cargo.exe`.
 
+## QEMU (verificado 2026-12-17)
+
+- Instalado vía winget (`SoftwareFreedomConservancy.QEMU` 11.1.0, instalador `qemu-w64-setup-20260811.exe`, hash verificado por winget).
+- `qemu-system-x86_64.exe --version` → `11.1.0 (v11.1.0-12130-ge470268ff4)` ✔
+- `qemu-system-aarch64.exe --version` → `11.1.0 (v11.1.0-12130-ge470268ff4)` ✔
+- Ruta: `C:\Program Files\QEMU\`. **Pendiente:** firmware UEFI OVMF (x86_64) y AAVMF (aarch64) — el paquete Windows no los incluye; descargar con checksum y documentar aquí (tarea NBL-8).
+
 ## Pendiente de verificación
 
-- **QEMU** (`qemu-system-x86_64` / `qemu-system-aarch64`) + firmware OVMF/AAVMF: instalación autorizada vía winget en curso al escribir esto; no se afirma hasta ejecutar `qemu-system-x86_64 --version`.
-- **GitHub CLI (`gh`)**: ídem; necesario para PRs/releases desde este host.
-- Smoke boot en QEMU: Fase 2 (spike ADR-0002). Hasta entonces no existe imagen bootable.
+- **GitHub CLI (`gh` 2.108.0)**: instalado (`C:\Program Files\GitHub CLI\gh.exe`) pero **sin autenticar** (`gh auth status` → no logueado). Requiere `gh auth login` del usuario. Los push por HTTPS ya funcionan vía credential manager.
+- Firmware OVMF/AAVMF y smoke boot en QEMU: Fase 2 (spike ADR-0002, tarea NBL-9). Hasta entonces no existe imagen bootable.
