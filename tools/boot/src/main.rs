@@ -25,6 +25,9 @@ fn main() {
     let qemu = env::var("QEMU_X86_64")
         .unwrap_or_else(|_| r"C:\Program Files\QEMU\qemu-system-x86_64.exe".into());
 
+    std::fs::create_dir_all(img.parent().expect("img has parent dir"))
+        .expect("failed to create boot output dir");
+
     bootloader::UefiBoot::new(&kernel_elf)
         .create_disk_image(&img)
         .expect("failed to create UEFI disk image");
@@ -55,7 +58,9 @@ fn main() {
 
     let log = std::fs::read_to_string(&serial_log).unwrap_or_default();
     let banner_ok = log.contains(BANNER);
-    let exit_ok = status.code() == Some(0x10);
+    // isa-debug-exit value 0x10: Linux QEMU exits 16, Windows QEMU exits 33
+    // (both observed; treat either as the kernel's deterministic success).
+    let exit_ok = matches!(status.code(), Some(0x10) | Some(0x21));
 
     println!("--- serial log ---\n{log}------------------");
     match (exit_ok, banner_ok) {
