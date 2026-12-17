@@ -1,27 +1,47 @@
-//! Nebulosa OS kernel entry point (NBL-9 boot spike).
+//! Nebulosa OS kernel entry point.
 //!
-//! Two boot paths under comparison in ADR-0002, selected by feature:
-//! - `boot-bootloader` (default): crate `bootloader` 0.11 (UEFI/BIOS x86_64).
-//! - `boot-limine`: Limine boot protocol 12.x (multi-arch, higher-half ELF).
-//!
-//! Serial I/O is spike-only code — the arch driver moves to
-//! `architectures/x86_64` in Fase 3/7 per ADR-0003.
+//! Boot path: Limine boot protocol (ADR-0002). The glue translates Limine
+//! responses into `nebulosa_hal::boot::BootInfo` (NBL-4) — the kernel never
+//! touches provider types outside this module. Serial I/O is spike-only code
+//! — the arch driver moves to `architectures/x86_64` in Fase 3/7 per
+//! ADR-0003. Non-x86_64 targets get a neutral stub until their boot path
+//! lands (NBL-7).
 
 #![no_std]
 #![no_main]
 
-#[cfg(all(feature = "boot-bootloader", feature = "boot-limine"))]
-compile_error!("boot-bootloader and boot-limine are mutually exclusive boot paths");
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "boot-bootloader", feature = "boot-limine")
-))]
-mod qemu {
+#[cfg(target_arch = "x86_64")]
+mod boot {
     use core::fmt::Write;
+    use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest};
+    use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
+    use nebulosa_hal::boot::{
+        BootInfo, FramebufferInfo, MemoryRegion, MemoryRegionType, PhysAddr, PixelFormat,
+    };
     use uart_16550::backend::PioBackend;
     use uart_16550::{Config, Uart16550Tty};
     use x86_64::instructions::port::Port;
+
+    // Layout per the official Limine test kernel: start marker, then requests
+    // (incl. base revision tag), then end marker.
+    #[used]
+    #[link_section = ".limine_requests_start_marker"]
+    static START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
+    #[used]
+    #[link_section = ".limine_requests"]
+    static BASE_REVISION: BaseRevision = BaseRevision::new();
+    #[used]
+    #[link_section = ".limine_requests"]
+    static HHDM_REQ: HhdmRequest = HhdmRequest::new();
+    #[used]
+    #[link_section = ".limine_requests"]
+    static MEMMAP_REQ: MemmapRequest = MemmapRequest::new();
+    #[used]
+    #[link_section = ".limine_requests"]
+    static FB_REQ: FramebufferRequest = FramebufferRequest::new();
+    #[used]
+    #[link_section = ".limine_requests_end_marker"]
+    static END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[repr(u32)]
@@ -48,79 +68,35 @@ mod qemu {
         unsafe { Uart16550Tty::new_port(0x3F8, Config::default()) }.expect("valid COM1 port")
     }
 
-    /// This function is called on panic (x86_64 spike builds).
+    /// This function is called on panic (x86_64 build).
     #[panic_handler]
     fn panic(info: &core::panic::PanicInfo) -> ! {
         let _ = writeln!(serial(), "PANIC: {info}");
         exit_qemu(QemuExitCode::Failed);
     }
-}
 
-// ---------------------------------------------------------------------------
-// Boot path A: crate `bootloader` 0.11
-// ---------------------------------------------------------------------------
-#[cfg(all(target_arch = "x86_64", feature = "boot-bootloader"))]
-mod boot {
-    use bootloader_api::info::Optional;
-    use bootloader_api::{entry_point, BootInfo};
-    use core::fmt::Write;
+    /// Spike cap on translated memory regions (QEMU reports ~34).
+    const MAX_REGIONS: usize = 256;
 
-    entry_point!(kernel_main);
-
-    fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
-        let mut port = super::qemu::serial();
-        writeln!(
-            port,
-            "Nebulosa OS x86_64 boot OK (NBL-9 spike, bootloader crate)"
-        )
-        .unwrap();
-        writeln!(
-            port,
-            "framebuffer present: {}",
-            matches!(boot_info.framebuffer, Optional::Some(_))
-        )
-        .unwrap();
-        writeln!(
-            port,
-            "memory regions: {}",
-            boot_info.memory_regions.iter().count()
-        )
-        .unwrap();
-        super::qemu::exit_qemu(super::qemu::QemuExitCode::Success);
+    fn map_region_type(t: u64) -> MemoryRegionType {
+        match t {
+            limine::memmap::MEMMAP_USABLE => MemoryRegionType::Usable,
+            limine::memmap::MEMMAP_RESERVED => MemoryRegionType::Reserved,
+            limine::memmap::MEMMAP_ACPI_RECLAIMABLE => MemoryRegionType::AcpiReclaimable,
+            limine::memmap::MEMMAP_ACPI_NVS => MemoryRegionType::AcpiNvs,
+            limine::memmap::MEMMAP_BAD_MEMORY => MemoryRegionType::BadMemory,
+            limine::memmap::MEMMAP_BOOTLOADER_RECLAIMABLE => {
+                MemoryRegionType::BootloaderReclaimable
+            }
+            limine::memmap::MEMMAP_EXECUTABLE_AND_MODULES => MemoryRegionType::KernelAndModules,
+            limine::memmap::MEMMAP_FRAMEBUFFER => MemoryRegionType::Framebuffer,
+            _ => MemoryRegionType::MappedReserved,
+        }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Boot path B: Limine boot protocol (higher-half ELF, multi-arch)
-// ---------------------------------------------------------------------------
-#[cfg(all(target_arch = "x86_64", feature = "boot-limine"))]
-mod boot {
-    use core::fmt::Write;
-    use limine::request::{FramebufferRequest, HhdmRequest};
-    use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
-
-    // Layout per the official Limine test kernel: base revision tag lives
-    // INSIDE the marker range (between start and end markers).
-    #[used]
-    #[link_section = ".limine_requests_start_marker"]
-    static START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
-    #[used]
-    #[link_section = ".limine_requests"]
-    static BASE_REVISION: BaseRevision = BaseRevision::new();
-    #[used]
-    #[link_section = ".limine_requests"]
-    static HHDM_REQ: HhdmRequest = HhdmRequest::new();
-    #[used]
-    #[link_section = ".limine_requests"]
-    static FB_REQ: FramebufferRequest = FramebufferRequest::new();
-    #[used]
-    #[link_section = ".limine_requests_end_marker"]
-    static END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 
     #[no_mangle]
     pub extern "C" fn _start() -> ! {
-        let mut port = super::qemu::serial();
-        writeln!(port, "Nebulosa OS x86_64 boot OK (NBL-9 spike, Limine)").unwrap();
+        let mut port = serial();
 
         if !BASE_REVISION.is_supported() {
             let _ = writeln!(
@@ -128,35 +104,73 @@ mod boot {
                 "base revision not supported: {:?}",
                 BASE_REVISION.actual_revision()
             );
-            super::qemu::exit_qemu(super::qemu::QemuExitCode::Failed);
+            exit_qemu(QemuExitCode::Failed);
         }
 
-        match HHDM_REQ.response() {
-            Some(resp) => writeln!(port, "hhdm offset: {:#x}", resp.offset).unwrap(),
-            None => writeln!(port, "no hhdm response").unwrap(),
-        }
-        match FB_REQ.response() {
-            Some(resp) => {
-                let fbs = resp.framebuffers();
-                writeln!(port, "framebuffers: {}", fbs.len()).unwrap();
-                for fb in fbs {
-                    writeln!(
-                        port,
-                        "fb: {}x{} bpp={} pitch={}",
-                        fb.width, fb.height, fb.bpp, fb.pitch
-                    )
-                    .unwrap();
+        let hhdm_offset = HHDM_REQ.response().map(|r| r.offset).unwrap_or(0);
+
+        // Translate the Limine memory map into hal regions (stack buffer; the
+        // spike never returns from _start, so the borrow outlives its use).
+        let mut regions = [MemoryRegion::EMPTY; MAX_REGIONS];
+        let mut n = 0usize;
+        if let Some(resp) = MEMMAP_REQ.response() {
+            for e in resp.entries() {
+                if n == regions.len() {
+                    break;
                 }
+                regions[n] = MemoryRegion {
+                    start: PhysAddr(e.base),
+                    len: e.length,
+                    kind: map_region_type(e.type_),
+                };
+                n += 1;
             }
-            None => writeln!(port, "no framebuffer response").unwrap(),
         }
-        super::qemu::exit_qemu(super::qemu::QemuExitCode::Success);
+
+        let framebuffer = FB_REQ
+            .response()
+            .and_then(|r| r.framebuffers().first().copied())
+            .map(|fb: &limine::framebuffer::Framebuffer| FramebufferInfo {
+                base: PhysAddr(fb.address() as u64),
+                width: fb.width as u32,
+                height: fb.height as u32,
+                stride_px: (fb.pitch / 4) as u32,
+                bpp: fb.bpp as u8,
+                format: if fb.red_mask_shift > fb.blue_mask_shift {
+                    PixelFormat::Rgb
+                } else {
+                    PixelFormat::Bgr
+                },
+            });
+
+        let boot = BootInfo {
+            hhdm_offset,
+            memory_regions: &regions[..n],
+            framebuffer,
+        };
+
+        writeln!(port, "Nebulosa OS x86_64 boot OK (NBL-4, hal::BootInfo)").unwrap();
+        writeln!(port, "hhdm offset: {:#x}", boot.hhdm_offset).unwrap();
+        writeln!(
+            port,
+            "regions: {} (usable: {:#x} bytes)",
+            boot.memory_regions.len(),
+            boot.total_usable_bytes()
+        )
+        .unwrap();
+        match boot.framebuffer {
+            Some(fb) => writeln!(
+                port,
+                "fb: {}x{} bpp={} fmt={:?} stride_px={}",
+                fb.width, fb.height, fb.bpp, fb.format, fb.stride_px
+            )
+            .unwrap(),
+            None => writeln!(port, "no framebuffer").unwrap(),
+        }
+        exit_qemu(QemuExitCode::Success);
     }
 }
 
-// ---------------------------------------------------------------------------
-// Non-x86_64 stub (real AArch64 boot: NBL-7)
-// ---------------------------------------------------------------------------
 #[cfg(not(target_arch = "x86_64"))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {

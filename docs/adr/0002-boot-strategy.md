@@ -10,7 +10,7 @@ El kernel necesita, por arquitectura: mapa de memoria física, framebuffer, HHDM
 
 ## Decisión
 
-**Adoptamos el boot protocol Limine (12.x) como vía de arranque del producto, para x86_64 y AArch64.** El kernel consume un `BootInfo` propio (tarea NBL-4) traducido desde las respuestas del protocolo en el glue de arranque, nunca los tipos del crate directamente. La variante `boot-bootloader` (crate rust-osdev) queda en el repo como referencia del spike y se elimina cuando NBL-4 aterrice.
+**Adoptamos el boot protocol Limine (12.x) como vía de arranque del producto, para x86_64 y AArch64.** El kernel consume un `BootInfo` propio (`hal::boot`, aterrizado con NBL-4: tests host 5/5 + boot QEMU verificado) traducido desde las respuestas del protocolo en el glue de arranque, nunca los tipos del crate directamente. La variante `boot-bootloader` (crate rust-osdev) **fue eliminada** al aterrizar NBL-4, como estaba previsto; su evidencia vive en el historial de git (PR #2) y en la tabla inferior.
 
 ## Evidencia del spike (2026-12-17)
 
