@@ -4,10 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["boot-bootloader"]
+# Boot paths under comparison in ADR-0002 (mutually exclusive).
+boot-bootloader = ["dep:bootloader_api"]
+boot-limine = ["dep:limine"]
+
 # Boot spike (NBL-9): pinned to the versions of the official bootloader
 # basic example (verified 2026-12-17). x86_64-only until each architecture
 # gets its own boot path (ADR-0002); hal integration lands in Fase 3.
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-bootloader_api = "0.11"
+bootloader_api = { version = "0.11", optional = true }
+limine = { version = "0.6", optional = true }
 uart_16550 = "0.8"
 x86_64 = "0.15"

@@ -3,7 +3,7 @@
 | ADR | Título | Estado | Fecha |
 |---|---|---|---|
 | [0001](0001-workspace-rust-no-std.md) | Workspace Rust `no_std` propio y modular | aceptado | 2026-12-17 |
-| [0002](0002-boot-strategy.md) | Estrategia de arranque x86_64/AArch64 (spike comparativo) | propuesto | 2026-12-17 |
+| [0002](0002-boot-strategy.md) | Estrategia de arranque x86_64/AArch64 (Limine elegido) | aceptado | 2026-12-17 |
 | [0003](0003-kernel-architecture-hal.md) | Núcleo monolítico modular + servicios userspace; HAL por traits | propuesto | 2026-12-17 |
 | [0004](0004-memory-management.md) | Gestión de memoria: frames, paginación, heap y address spaces | propuesto | 2026-12-17 |
 | [0005](0005-process-scheduler-ipc.md) | Procesos, hilos, scheduler e IPC | propuesto | 2026-12-17 |
