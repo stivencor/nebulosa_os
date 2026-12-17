@@ -27,7 +27,7 @@ Fuera de alcance permanente: usar otro kernel como base; ejecutar el kernel sobr
 | MCP | `atlassian`, `browse`, `context7`, `playwright`, `rea` → **connected** (`opencode-cli mcp list`) | — |
 | Git | `git 2.53.0.windows.3`; identidad `stivencor` configurada | OK |
 | GitHub CLI | **`gh` ausente** (ni en `PATH` ni en rutas habituales) | Instalar (requiere autorización, §4) |
-| GitHub repo | `stivencor/nebulosa_os` **existe, vacío y privado** (API sin auth = 404; `git ls-remote` autenticado = 0 refs; repo inexistente de control = error 128) | Inicializar repo local y primer push en Fase 0/1 |
+| GitHub repo | `stivencor/nebulosa_os` **existe y es privado** (API sin auth = 404; repo inexistente de control = error 128). Repo local inicializado y primer push verificado: commit `f62117a` en `main` y `develop` | OK (credenciales HTTPS almacenadas funcionan para push) |
 | Jira | Sitio `jamescordoba.atlassian.net`, acceso **read-write**. Único proyecto: `KAN` ("Software Developer"). **No existe proyecto Nebulosa OS.** El MCP de Atlassian **no expone** operaciones para crear proyectos ni boards (`discover` sin resultados; catálogo sin `createJiraProject`) | Crear proyecto+board desde la UI de Jira (acción de administrador) o decidir alternativa (§4) |
 | Rust | **Ausente**: sin `rustc`/`cargo`/`rustup` en `PATH` ni en `~/.cargo/bin` | Instalar rustup (Fase 1, requiere autorización) |
 | QEMU | **Ausente** (`qemu-system-x86_64`/`aarch64` no encontrados) | Instalar (Fase 1, requiere autorización) |
@@ -39,7 +39,7 @@ Fuera de alcance permanente: usar otro kernel como base; ejecutar el kernel sobr
 
 1. **Jira:** crear el proyecto Nebulosa OS (clave corta propuesta: `NBL`) y su board desde la UI de Jira. Mientras tanto no se crean issues (sería contaminar `KAN`).
 2. **Toolchain:** autorizar instalación de rustup, QEMU y GitHub CLI (usuario, sin admin si es posible vía winget/rustup-init).
-3. **Verificar push** a GitHub en el primer commit de Fase 0 (credenciales HTTPS almacenadas parecen funcionar para `ls-remote`; se confirma al hacer push).
+3. ~~Verificar push a GitHub~~ — **Hecho:** push de `main` y `develop` (`f62117a`) correcto el 2026-12-17.
 
 ## 5. Equipo de agentes (mapeo a capacidades reales)
 
