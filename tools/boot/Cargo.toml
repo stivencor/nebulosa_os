@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "boot"
+path = "src/main.rs"
+
+[[bin]]
+name = "mkiso"
+path = "src/mkiso.rs"
+
 [dependencies]
 # Host-side image builder from the bootloader crate (same version family as
 # the kernel's bootloader_api).

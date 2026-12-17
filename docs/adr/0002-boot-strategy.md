@@ -1,33 +1,53 @@
-# ADR-0002: Estrategia de arranque x86_64/AArch64 (spike comparativo)
+# ADR-0002: Estrategia de arranque x86_64/AArch64
 
 **Fecha**: 2026-12-17
-**Estado**: propuesto
-**Decisores**: Arquitecto del sistema, Hardware Engineer
+**Estado**: aceptado (spike ejecutable completado; evidencia abajo)
+**Decisores**: Arquitecto del sistema, Hardware Engineer, Rust Kernel Engineer
 
 ## Contexto
 
-El núcleo necesita, por arquitectura: mapa de memoria física, framebuffer (GOP), y traspaso de control tras `ExitBootServices` (UEFI) o equivalente BIOS. Investigado con Context7: el crate `bootloader` (rust-osdev) soporta BIOS/UEFI en x86_64 entregando `BootInfo`; `uefi-rs` ofrece GOP, `memory_map` y `exit_boot_services` para aplicaciones EFI. Limine soporta un protocolo multarquitectura (x86_64/AArch64) pero aún no se ha verificado su documentación en esta auditoría.
+El kernel necesita, por arquitectura: mapa de memoria física, framebuffer, HHDM y traspaso de control. Se compararon las vías con evidencia ejecutable en el spike NBL-9 (commits `4cb9ec7` y el spike Limine en `feature/NBL-9-limine-spike`), ambas arrancando en QEMU 11.1.0 con OVMF `edk2-stable202611-r1`.
 
 ## Decisión
 
-Ejecutamos un **spike en Fase 2** comparando tres vías contra criterios de salida únicos: (a) `bootloader` crate en x86_64 + app EFI `uefi-rs` propia en AArch64; (b) Limine en ambas; (c) bootloader UEFI propio con `uefi-rs` en ambas. Criterios: boot por serie en QEMU (`q35` y `virt`) con firmware OVMF/AAVMF, `BootInfo` equivalente (memoria + GOP), tamaño/complejidad, licencia y mantenimiento. El kernel consume un **`BootInfo` propio definido en `hal`**, nunca el tipo del proveedor, para poder cambiar de bootloader sin tocar el núcleo. La elección se acepta/cierra este ADR con la evidencia del spike.
+**Adoptamos el boot protocol Limine (12.x) como vía de arranque del producto, para x86_64 y AArch64.** El kernel consume un `BootInfo` propio (tarea NBL-4) traducido desde las respuestas del protocolo en el glue de arranque, nunca los tipos del crate directamente. La variante `boot-bootloader` (crate rust-osdev) queda en el repo como referencia del spike y se elimina cuando NBL-4 aterrice.
+
+## Evidencia del spike (2026-12-17)
+
+| Criterio | (a) crate `bootloader` 0.11 | (b) Limine 12.12 | (c) bootloader UEFI propio (uefi-rs) |
+|---|---|---|---|
+| Boot UEFI x86_64 | ✔ `BOOT SPIKE OK` (banner, framebuffer presente, 107 regiones memoria) | ✔ `LIMINE SPIKE OK` (base rev 6, HHDM `0xffff800000000000`, fb 1280×800×32) | No probado (coste estimado: semanas) |
+| AArch64 | ✘ solo x86_64 | ✔ `BOOTAA64.EFI` incluido en los binarios | ✔ posible (trabajo propio por arch) |
+| Integración kernel | `bootloader_api` (mínimo esfuerzo) | crate `limine` 0.6 + linker script higher-half propio (más control, menos magia) | todo propio |
+| Build system | interno complejo: **falló con rutas de usuario con espacios** en windows-gnu (evidencia en ADR-0008) | binarios precompilados + ISO estándar (xorriso vía Docker) | propio |
+| Madurez/mantenimiento | experimental, API cambiante | maduro, spec pública (base rev 6), multiboot | 100% propio (máximo mantenimiento) |
+| BIOS + UEFI | ✔ ambos | ✔ ambos | propio |
+
+Las tres vías exigen nightly para el producto (Fase 4 necesita `abi_x86_interrupt`; además `limine` 0.6 usa `ptr_metadata`).
 
 ## Alternativas consideradas
 
-### Alternativa 1: Solo BIOS legacy x86_64
-- **Por qué no**: AArch64 no tiene BIOS; UEFI es el camino común y el presente.
+### (a) crate `bootloader` (rust-osdev) — como vía única
+- **Ventajas**: integración mínima; ya funcionando.
+- **Inconvenientes**: sin AArch64; build system interno frágil en Windows; experimental.
+- **Por qué no**: obliga a mantener dos vías de arranque (x86_64 y AArch64) en vez de una.
 
-### Alternativa 2: Bootloader 100% propio desde el día uno en ambas arquitecturas
-- **Ventajas**: control total, sin dependencia experimental.
-- **Inconvenientes**: retrasa el primer arranque (Fase 2) semanas.
-- **Por qué no**: se reevalúa tras el spike si (a)/(b) fallan los criterios.
+### (c) Bootloader UEFI propio con uefi-rs — desde el día uno
+- **Ventajas**: control total, cero dependencias de boot.
+- **Inconvenientes**: reescribir GOP, memory map, ELF loader y page tables handoff por arquitectura antes de tener núcleo.
+- **Por qué no**: duplica gratis lo que Limine da probado; se reevalúa en fases posteriores si hay necesidades que Limine no cubra (se documentaría en ADR nuevo).
 
 ## Consecuencias
 
 ### Positivas
-- Primer arranque temprano en x86_64; desacoplamiento del proveedor.
-- Decisión basada en evidencia ejecutable, no en preferencias.
+- Una sola vía de arranque para x86_64 y AArch64 (misma disciplina de pruebas).
+- Desacoplamiento limpio: el kernel solo conoce `hal::BootInfo` (NBL-4).
+- Herramienta de imagen simple y reproducible (`tools/boot` bin `mkiso`; xorriso vía Docker coincide con CI).
+
+### Negativas
+- Linker script higher-half propio (ya escrito y probado: `kernel/linker.ld`).
+- Dependencia del proyecto Limine (vigilada en `project/DEPENDENCIES.md`).
 
 ### Riesgos
-- API experimental de `bootloader` cambiante → mitigación: `BootInfo` propio + pin de versión exacta.
-- Limine sin verificar → mitigación: verificar docs oficiales antes del spike; si no cumple licencias/mantenimiento, se descarta registrado.
+- El crate `limine` 0.6 es un fork reciente de la interfaz Rust (repo `limine-boot-rust`, MIT/Apache) → mitigación: son 891 líneas; si se abandona, el protocolo se implementa a mano (es una spec pública, no una caja negra).
+- El setup QEMU del spike es UEFI-first; BIOS legacy se probará al definir los artifacts de instalación (Fase 18).

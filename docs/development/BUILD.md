@@ -22,6 +22,18 @@ Resultado (2026-12-17): todos con exit 0. Nivel de evidencia: **compilado**.
 
 > Nota: `--workspace` con `--target <bare-metal>` rompería `tools/boot` (crate de host con `std`); usar siempre `-p` por crate como arriba.
 
+### Firmware Limine (verificado 2026-12-17)
+
+Fuente oficial: [limine-bootloader/limine](https://github.com/limine-bootloader/limine) release `v12.12.0`, asset `limine-binary.zip` → `build/firmware/limine/`.
+
+```powershell
+New-Item -ItemType Directory -Force -Path build\firmware\limine | Out-Null
+Invoke-WebRequest -Uri "https://github.com/limine-bootloader/limine/releases/download/v12.12.0/limine-binary.zip" -OutFile build\firmware\limine\limine-binary.zip
+# Checksum fijado (SHA256): 94A02D9F4E35708FB3320B3CF371C7D2B8DD7500E4D71B67642BAF8DD626E64B
+(Get-FileHash build\firmware\limine\limine-binary.zip -Algorithm SHA256).Hash
+Expand-Archive build\firmware\limine\limine-binary.zip -DestinationPath build\firmware\limine -Force
+```
+
 ## Boot spike x86_64 (NBL-9, verificado)
 
 ```powershell
@@ -30,6 +42,19 @@ cargo run -p boot -- target/x86_64-unknown-none/debug/nebulosa-kernel
 ```
 
 El harness (`tools/boot`) construye `target/boot/uefi.img` con `UefiBoot`, arranca QEMU con OVMF y aserta: banner `Nebulosa OS x86_64 boot OK` en el log de serie + exit code 0x10 de QEMU → imprime `BOOT SPIKE OK`.
+
+### Vía Limine (elegida en ADR-0002, verificado)
+
+Requiere Docker (para xorriso) y el firmware Limine descargado (ver arriba):
+
+```powershell
+cargo build --no-default-features --features boot-limine -p nebulosa-kernel --target x86_64-unknown-none --config "target.x86_64-unknown-none.rustflags=['-C','code-model=kernel','-C','relocation-model=static','-C','link-arg=-Tkernel/linker.ld']"
+cargo run -p boot --bin mkiso -- target/x86_64-unknown-none/debug/nebulosa-kernel
+```
+
+El harness construye la ISO híbrida (BIOS+UEFI) en `target/limine/nebulosa.iso` (xorriso vía Docker), instala los stages BIOS con `limine.exe`, arranca QEMU con OVMF y aserta banner + HHDM + framebuffer → imprime `LIMINE SPIKE OK`.
+
+Resultado (2026-12-17): `LIMINE SPIKE OK` — banner por serie, base revision 6 negociado, hhdm offset `0xffff800000000000`, framebuffer 1280×800 bpp=32.
 
 Si `cargo` no está en el `PATH` de una shell antigua, reinicia la terminal tras instalar rustup o usa `%USERPROFILE%\.cargo\bin\cargo.exe`.
 
