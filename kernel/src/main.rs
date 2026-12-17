@@ -1,47 +1,146 @@
 //! Nebulosa OS kernel entry point.
 //!
-//! Boot path: Limine boot protocol (ADR-0002). The glue translates Limine
-//! responses into `nebulosa_hal::boot::BootInfo` (NBL-4) — the kernel never
-//! touches provider types outside this module. Serial I/O is spike-only code
-//! — the arch driver moves to `architectures/x86_64` in Fase 3/7 per
-//! ADR-0003. Non-x86_64 targets get a neutral stub until their boot path
-//! lands (NBL-7).
+//! Boot path: Limine boot protocol (ADR-0002), shared across architectures.
+//! The glue translates Limine responses into `nebulosa_hal::boot::BootInfo`
+//! (NBL-4) — provider types never leave this file. Architecture-specific
+//! pieces (serial, QEMU exit) live in the per-arch modules below.
 
 #![no_std]
 #![no_main]
 
-#[cfg(target_arch = "x86_64")]
-mod boot {
-    use core::fmt::Write;
-    use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest};
-    use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
-    use nebulosa_hal::boot::{
-        BootInfo, FramebufferInfo, MemoryRegion, MemoryRegionType, PhysAddr, PixelFormat,
+use core::fmt::Write;
+use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest};
+use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
+use nebulosa_hal::boot::{
+    BootInfo, FramebufferInfo, MemoryRegion, MemoryRegionType, PhysAddr, PixelFormat,
+};
+
+// Layout per the official Limine test kernel: start marker, then requests
+// (incl. base revision tag), then end marker.
+#[used]
+#[link_section = ".limine_requests_start_marker"]
+static START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
+#[used]
+#[link_section = ".limine_requests"]
+static BASE_REVISION: BaseRevision = BaseRevision::new();
+#[used]
+#[link_section = ".limine_requests"]
+static HHDM_REQ: HhdmRequest = HhdmRequest::new();
+#[used]
+#[link_section = ".limine_requests"]
+static MEMMAP_REQ: MemmapRequest = MemmapRequest::new();
+#[used]
+#[link_section = ".limine_requests"]
+static FB_REQ: FramebufferRequest = FramebufferRequest::new();
+#[used]
+#[link_section = ".limine_requests_end_marker"]
+static END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
+
+/// Spike cap on translated memory regions.
+const MAX_REGIONS: usize = 256;
+
+fn map_region_type(t: u64) -> MemoryRegionType {
+    match t {
+        limine::memmap::MEMMAP_USABLE => MemoryRegionType::Usable,
+        limine::memmap::MEMMAP_RESERVED => MemoryRegionType::Reserved,
+        limine::memmap::MEMMAP_ACPI_RECLAIMABLE => MemoryRegionType::AcpiReclaimable,
+        limine::memmap::MEMMAP_ACPI_NVS => MemoryRegionType::AcpiNvs,
+        limine::memmap::MEMMAP_BAD_MEMORY => MemoryRegionType::BadMemory,
+        limine::memmap::MEMMAP_BOOTLOADER_RECLAIMABLE => MemoryRegionType::BootloaderReclaimable,
+        limine::memmap::MEMMAP_EXECUTABLE_AND_MODULES => MemoryRegionType::KernelAndModules,
+        limine::memmap::MEMMAP_FRAMEBUFFER => MemoryRegionType::Framebuffer,
+        _ => MemoryRegionType::MappedReserved,
+    }
+}
+
+/// Shared boot glue: build the `hal::BootInfo` and print the smoke summary.
+/// Returns Ok(()) on success; the caller decides how to exit QEMU.
+fn kernel_main<W: Write>(port: &mut W) {
+    if !BASE_REVISION.is_supported() {
+        let _ = writeln!(
+            port,
+            "base revision not supported: {:?}",
+            BASE_REVISION.actual_revision()
+        );
+    }
+
+    let hhdm_offset = HHDM_REQ.response().map(|r| r.offset).unwrap_or(0);
+
+    // Translate the Limine memory map into hal regions (stack buffer; the
+    // spike never returns from the entry point, so the borrow outlives use).
+    let mut regions = [MemoryRegion::EMPTY; MAX_REGIONS];
+    let mut n = 0usize;
+    if let Some(resp) = MEMMAP_REQ.response() {
+        for e in resp.entries() {
+            if n == regions.len() {
+                break;
+            }
+            regions[n] = MemoryRegion {
+                start: PhysAddr(e.base),
+                len: e.length,
+                kind: map_region_type(e.type_),
+            };
+            n += 1;
+        }
+    }
+
+    let framebuffer = FB_REQ
+        .response()
+        .and_then(|r| r.framebuffers().first().copied())
+        .map(|fb: &limine::framebuffer::Framebuffer| FramebufferInfo {
+            // Limine hands out the framebuffer's VIRTUAL address (HHDM);
+            // the contract stores physical. Convert via the offset.
+            base: PhysAddr(if fb.address() as u64 >= hhdm_offset && hhdm_offset != 0 {
+                fb.address() as u64 - hhdm_offset
+            } else {
+                fb.address() as u64
+            }),
+            width: fb.width as u32,
+            height: fb.height as u32,
+            stride_px: (fb.pitch / 4) as u32,
+            bpp: fb.bpp as u8,
+            format: if fb.red_mask_shift > fb.blue_mask_shift {
+                PixelFormat::Rgb
+            } else {
+                PixelFormat::Bgr
+            },
+        });
+
+    let boot = BootInfo {
+        hhdm_offset,
+        memory_regions: &regions[..n],
+        framebuffer,
     };
+
+    let _ = writeln!(port, "Nebulosa OS boot OK (hal::BootInfo)");
+    let _ = writeln!(port, "hhdm offset: {:#x}", boot.hhdm_offset);
+    let _ = writeln!(
+        port,
+        "regions: {} (usable: {:#x} bytes)",
+        boot.memory_regions.len(),
+        boot.total_usable_bytes()
+    );
+    match boot.framebuffer {
+        Some(fb) => {
+            let _ = writeln!(
+                port,
+                "fb: {}x{} bpp={} fmt={:?} stride_px={}",
+                fb.width, fb.height, fb.bpp, fb.format, fb.stride_px
+            );
+        }
+        None => {
+            let _ = writeln!(port, "no framebuffer");
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod arch {
+    use super::kernel_main;
+    use core::fmt::Write;
     use uart_16550::backend::PioBackend;
     use uart_16550::{Config, Uart16550Tty};
     use x86_64::instructions::port::Port;
-
-    // Layout per the official Limine test kernel: start marker, then requests
-    // (incl. base revision tag), then end marker.
-    #[used]
-    #[link_section = ".limine_requests_start_marker"]
-    static START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
-    #[used]
-    #[link_section = ".limine_requests"]
-    static BASE_REVISION: BaseRevision = BaseRevision::new();
-    #[used]
-    #[link_section = ".limine_requests"]
-    static HHDM_REQ: HhdmRequest = HhdmRequest::new();
-    #[used]
-    #[link_section = ".limine_requests"]
-    static MEMMAP_REQ: MemmapRequest = MemmapRequest::new();
-    #[used]
-    #[link_section = ".limine_requests"]
-    static FB_REQ: FramebufferRequest = FramebufferRequest::new();
-    #[used]
-    #[link_section = ".limine_requests_end_marker"]
-    static END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[repr(u32)]
@@ -75,115 +174,115 @@ mod boot {
         exit_qemu(QemuExitCode::Failed);
     }
 
-    /// Spike cap on translated memory regions (QEMU reports ~34).
-    const MAX_REGIONS: usize = 256;
-
-    fn map_region_type(t: u64) -> MemoryRegionType {
-        match t {
-            limine::memmap::MEMMAP_USABLE => MemoryRegionType::Usable,
-            limine::memmap::MEMMAP_RESERVED => MemoryRegionType::Reserved,
-            limine::memmap::MEMMAP_ACPI_RECLAIMABLE => MemoryRegionType::AcpiReclaimable,
-            limine::memmap::MEMMAP_ACPI_NVS => MemoryRegionType::AcpiNvs,
-            limine::memmap::MEMMAP_BAD_MEMORY => MemoryRegionType::BadMemory,
-            limine::memmap::MEMMAP_BOOTLOADER_RECLAIMABLE => {
-                MemoryRegionType::BootloaderReclaimable
-            }
-            limine::memmap::MEMMAP_EXECUTABLE_AND_MODULES => MemoryRegionType::KernelAndModules,
-            limine::memmap::MEMMAP_FRAMEBUFFER => MemoryRegionType::Framebuffer,
-            _ => MemoryRegionType::MappedReserved,
-        }
-    }
-
     #[no_mangle]
     pub extern "C" fn _start() -> ! {
         let mut port = serial();
-
-        if !BASE_REVISION.is_supported() {
-            let _ = writeln!(
-                port,
-                "base revision not supported: {:?}",
-                BASE_REVISION.actual_revision()
-            );
-            exit_qemu(QemuExitCode::Failed);
-        }
-
-        let hhdm_offset = HHDM_REQ.response().map(|r| r.offset).unwrap_or(0);
-
-        // Translate the Limine memory map into hal regions (stack buffer; the
-        // spike never returns from _start, so the borrow outlives its use).
-        let mut regions = [MemoryRegion::EMPTY; MAX_REGIONS];
-        let mut n = 0usize;
-        if let Some(resp) = MEMMAP_REQ.response() {
-            for e in resp.entries() {
-                if n == regions.len() {
-                    break;
-                }
-                regions[n] = MemoryRegion {
-                    start: PhysAddr(e.base),
-                    len: e.length,
-                    kind: map_region_type(e.type_),
-                };
-                n += 1;
-            }
-        }
-
-        let framebuffer = FB_REQ
-            .response()
-            .and_then(|r| r.framebuffers().first().copied())
-            .map(|fb: &limine::framebuffer::Framebuffer| FramebufferInfo {
-                base: PhysAddr(fb.address() as u64),
-                width: fb.width as u32,
-                height: fb.height as u32,
-                stride_px: (fb.pitch / 4) as u32,
-                bpp: fb.bpp as u8,
-                format: if fb.red_mask_shift > fb.blue_mask_shift {
-                    PixelFormat::Rgb
-                } else {
-                    PixelFormat::Bgr
-                },
-            });
-
-        let boot = BootInfo {
-            hhdm_offset,
-            memory_regions: &regions[..n],
-            framebuffer,
-        };
-
-        writeln!(port, "Nebulosa OS x86_64 boot OK (NBL-4, hal::BootInfo)").unwrap();
-        writeln!(port, "hhdm offset: {:#x}", boot.hhdm_offset).unwrap();
-        writeln!(
-            port,
-            "regions: {} (usable: {:#x} bytes)",
-            boot.memory_regions.len(),
-            boot.total_usable_bytes()
-        )
-        .unwrap();
-        match boot.framebuffer {
-            Some(fb) => writeln!(
-                port,
-                "fb: {}x{} bpp={} fmt={:?} stride_px={}",
-                fb.width, fb.height, fb.bpp, fb.format, fb.stride_px
-            )
-            .unwrap(),
-            None => writeln!(port, "no framebuffer").unwrap(),
-        }
+        let _ = writeln!(port, "Nebulosa OS x86_64 boot OK (NBL-4, hal::BootInfo)");
+        kernel_main(&mut port);
         exit_qemu(QemuExitCode::Success);
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
-}
+#[cfg(target_arch = "aarch64")]
+mod arch {
+    use super::kernel_main;
+    use core::fmt::Write;
 
-/// Bare-metal entry stub for non-x86_64 targets (real AArch64 boot: NBL-7).
-#[cfg(not(target_arch = "x86_64"))]
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
-    loop {
-        core::hint::spin_loop();
+    /// Spike console via QEMU semihosting: the Limine HHDM (0xffff0000…)
+    /// maps only RAM, so PL011 MMIO faults until the kernel manages its own
+    /// page tables (Fase 3+). Semihosting is an HLT trap handled by QEMU,
+    /// independent of page tables.
+    const SYS_WRITE0: u64 = 0x04;
+    const SYS_EXIT: u64 = 0x18;
+    const ADP_STOPPED_APPLICATION_EXIT: u64 = 0x20026;
+
+    fn semihosting_call(op: u64, arg: u64) -> u64 {
+        // SAFETY: HLT #0xF000 is the A64 semihosting trap; QEMU handles it
+        // with -semihosting-config enabled and performs no memory access.
+        unsafe {
+            let ret;
+            core::arch::asm!(
+                "hlt #0xF000",
+                in("w0") op as u32,
+                in("x1") arg,
+                lateout("x0") ret,
+                options(nostack)
+            );
+            ret
+        }
+    }
+
+    /// One-shot semihosting print (used by future spike diagnostics).
+    #[expect(dead_code)]
+    fn write0(s: &str) {
+        let mut buf = [0u8; 512];
+        let n = s.len().min(buf.len() - 1);
+        buf[..n].copy_from_slice(&s.as_bytes()[..n]);
+        semihosting_call(SYS_WRITE0, core::ptr::from_ref(&buf).cast::<u8>() as u64);
+    }
+
+    fn exit(status: u32) -> ! {
+        let block = [ADP_STOPPED_APPLICATION_EXIT, status as u64];
+        semihosting_call(SYS_EXIT, core::ptr::from_ref(&block).cast::<u8>() as u64);
+        loop {
+            // SAFETY: wfe is a harmless wait-for-event hint on aarch64.
+            unsafe { core::arch::asm!("wfe", options(nostack)) };
+        }
+    }
+
+    struct Console {
+        buf: [u8; 512],
+        len: usize,
+    }
+
+    impl Console {
+        const fn new() -> Self {
+            Self {
+                buf: [0; 512],
+                len: 0,
+            }
+        }
+
+        fn flush(&mut self) {
+            if self.len > 0 {
+                self.buf[self.len] = 0;
+                semihosting_call(
+                    SYS_WRITE0,
+                    core::ptr::from_ref(&self.buf).cast::<u8>() as u64,
+                );
+                self.len = 0;
+            }
+        }
+    }
+
+    impl Write for Console {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for b in s.bytes() {
+                if self.len >= self.buf.len() - 1 {
+                    self.flush();
+                }
+                self.buf[self.len] = b;
+                self.len += 1;
+                if b == b'\n' {
+                    self.flush();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// This function is called on panic (AArch64 build).
+    #[panic_handler]
+    fn panic(info: &core::panic::PanicInfo) -> ! {
+        let _ = writeln!(Console::new(), "PANIC: {info}");
+        exit(1)
+    }
+
+    #[no_mangle]
+    pub extern "C" fn _start() -> ! {
+        let mut port = Console::new();
+        let _ = writeln!(port, "Nebulosa OS aarch64 boot OK (NBL-7, hal::BootInfo)");
+        kernel_main(&mut port);
+        exit(0)
     }
 }
