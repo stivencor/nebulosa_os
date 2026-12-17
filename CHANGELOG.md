@@ -13,3 +13,9 @@ Versionado: [SemVer](https://semver.org/lang/es/) — ver `project/RELEASE_POLIC
 - Instrucciones de proyecto para agentes en `AGENTS.md`.
 - Fase 1 (inicio): workspace Cargo `no_std` (`kernel` + `hal`), `rust-toolchain.toml`
   fijado a 1.100.1, CI de formato/clippy/check en ambos targets, guía `docs/development/BUILD.md`.
+- Fase 2: kernel arranca por UEFI en QEMU x86_64 (spikes `bootloader` crate y
+  Limine; ADR-0002 aceptado con Limine como vía única), tool `tools/boot` con
+  harness determinista (banner + exit code), firmware OVMF/Limine con checksums.
+- Fase 2 (NBL-4): `hal::boot::BootInfo` propio (memoria, framebuffer, HHDM)
+  con tests en host y glue Limine→BootInfo verificado en QEMU; variante
+  `boot-bootloader` eliminada según ADR-0002.
