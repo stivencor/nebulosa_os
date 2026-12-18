@@ -14,6 +14,7 @@ use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 use nebulosa_hal::boot::{
     BootInfo, FramebufferInfo, MemoryRegion, MemoryRegionType, PhysAddr, PixelFormat,
 };
+use nebulosa_hal::frame::FrameBitmap;
 
 // Layout per the official Limine test kernel: start marker, then requests
 // (incl. base revision tag), then end marker.
@@ -53,8 +54,8 @@ fn map_region_type(t: u64) -> MemoryRegionType {
     }
 }
 
-/// Shared boot glue: build the `hal::BootInfo` and print the smoke summary.
-/// Returns Ok(()) on success; the caller decides how to exit QEMU.
+/// Shared boot glue: build the `hal::BootInfo`, then run the ordered init
+/// sequence (memory map → frame allocator → smoke) — NBL-12.
 fn kernel_main<W: Write>(port: &mut W) {
     if !BASE_REVISION.is_supported() {
         let _ = writeln!(
@@ -112,11 +113,10 @@ fn kernel_main<W: Write>(port: &mut W) {
         framebuffer,
     };
 
-    let _ = writeln!(port, "Nebulosa OS boot OK (hal::BootInfo)");
-    let _ = writeln!(port, "hhdm offset: {:#x}", boot.hhdm_offset);
+    let _ = writeln!(port, "[boot] hhdm offset: {:#x}", boot.hhdm_offset);
     let _ = writeln!(
         port,
-        "regions: {} (usable: {:#x} bytes)",
+        "[boot] memory map: {} regions (usable: {:#x} bytes)",
         boot.memory_regions.len(),
         boot.total_usable_bytes()
     );
@@ -124,14 +124,93 @@ fn kernel_main<W: Write>(port: &mut W) {
         Some(fb) => {
             let _ = writeln!(
                 port,
-                "fb: {}x{} bpp={} fmt={:?} stride_px={}",
+                "[boot] fb: {}x{} bpp={} fmt={:?} stride_px={}",
                 fb.width, fb.height, fb.bpp, fb.format, fb.stride_px
             );
         }
         None => {
-            let _ = writeln!(port, "no framebuffer");
+            let _ = writeln!(port, "[boot] no framebuffer");
         }
     }
+
+    // ---- [mem] frame allocator init: carve the bitmap from the largest
+    // usable region (via HHDM) and reserve it. Deterministic on failure:
+    // log + exit instead of panic.
+    let words = match nebulosa_hal::frame::required_words(boot.memory_regions) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = writeln!(port, "[mem] FAIL: required_words: {e:?}");
+            return;
+        }
+    };
+    let largest = boot
+        .memory_regions
+        .iter()
+        .filter(|r| r.kind == MemoryRegionType::Usable)
+        .max_by_key(|r| r.len);
+    let Some(largest) = largest else {
+        let _ = writeln!(port, "[mem] FAIL: no usable region for the bitmap");
+        return;
+    };
+    let bitmap_bytes = words as u64 * 8;
+    let bitmap_frames = bitmap_bytes
+        .div_ceil(nebulosa_hal::frame::FRAME_SIZE)
+        .max(1);
+    let bitmap_start = (largest.end().0 - bitmap_frames * nebulosa_hal::frame::FRAME_SIZE)
+        & !(nebulosa_hal::frame::FRAME_SIZE - 1);
+
+    // SAFETY: hhdm_offset maps all physical RAM; the carve range lies inside
+    // a usable region and is marked allocated right after construction.
+    let bitmap_slice = unsafe {
+        core::slice::from_raw_parts_mut((boot.hhdm_offset + bitmap_start) as *mut u64, words)
+    };
+    let mut frames = match FrameBitmap::new(boot.memory_regions, bitmap_slice) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = writeln!(port, "[mem] FAIL: FrameBitmap::new: {e:?}");
+            return;
+        }
+    };
+    if let Err(e) = frames.reserve_range(
+        PhysAddr(bitmap_start),
+        PhysAddr(bitmap_start + bitmap_frames * nebulosa_hal::frame::FRAME_SIZE),
+    ) {
+        let _ = writeln!(port, "[mem] FAIL: reserve bitmap carve: {e:?}");
+        return;
+    }
+    let _ = writeln!(
+        port,
+        "[mem] frames: total={} free={} (bitmap carve at {:#x}, {} frame(s))",
+        frames.total_frames(),
+        frames.free_frames(),
+        bitmap_start,
+        bitmap_frames
+    );
+
+    // ---- [mem] smoke: allocator exercises on real boot memory.
+    let a = frames.alloc();
+    let b = frames.alloc_contiguous(2);
+    let _ = writeln!(port, "[mem] smoke: alloc → {:?}", a.map(|p| p.as_u64()));
+    let _ = writeln!(
+        port,
+        "[mem] smoke: alloc_contiguous(2) → {:?}",
+        b.map(|p| p.as_u64())
+    );
+    if let Some(a) = a {
+        let _ = frames.free(a);
+    }
+    if let Some(b) = b {
+        let _ = frames.free(b);
+        let _ = frames.free(PhysAddr(b.as_u64() + nebulosa_hal::frame::FRAME_SIZE));
+    }
+    let _ = writeln!(
+        port,
+        "[mem] smoke: counters after free-back: allocated={} free={}",
+        frames.allocated_frames(),
+        frames.free_frames()
+    );
+
+    let _ = writeln!(port, "[ready]");
 }
 
 #[cfg(target_arch = "x86_64")]
