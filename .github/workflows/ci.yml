@@ -30,3 +30,36 @@ jobs:
         run: cargo check -p nebulosa-kernel -p nebulosa-hal --target aarch64-unknown-none
       - name: Check host tools (boot)
         run: cargo check -p boot
+
+  qemu-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "nightly-2026-12-16"
+          targets: "x86_64-unknown-none,aarch64-unknown-none"
+          components: "rustfmt,clippy,llvm-tools,rust-src"
+      - name: Install QEMU and xorriso
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-system-arm xorriso
+      - name: Download firmware (pinned, checksum-verified)
+        run: |
+          mkdir -p build/firmware/limine
+          curl -fsSL -o build/firmware/edk2.tar.xz \
+            https://github.com/rust-osdev/ovmf-prebuilt/releases/download/edk2-stable202611-r1/edk2-stable202611-r1-bin.tar.xz
+          echo "B8D88DF5E1E8C485B133E704BB8C2BF73B054FB721DE6832E8F926319A923554  build/firmware/edk2.tar.xz" | sha256sum -c -
+          tar -xJf build/firmware/edk2.tar.xz -C build/firmware
+          curl -fsSL -o build/firmware/limine/limine.tar.gz \
+            https://github.com/limine-bootloader/limine/releases/download/v12.12.0/limine-binary.tar.gz
+          echo "C79F417DBDA8F431C6907F1306DA83205FE4200130D7D5011786D290E860FF40  build/firmware/limine/limine.tar.gz" | sha256sum -c -
+          tar -xzf build/firmware/limine/limine.tar.gz -C build/firmware/limine
+      - name: Build kernels
+        run: |
+          cargo build -p nebulosa-kernel --target x86_64-unknown-none --config "target.x86_64-unknown-none.rustflags=['-C','code-model=kernel','-C','relocation-model=static','-C','link-arg=-Tkernel/linker.ld']"
+          cargo build -p nebulosa-kernel --target aarch64-unknown-none --config "target.aarch64-unknown-none.rustflags=['-C','code-model=small','-C','relocation-model=static','-C','link-arg=-Tkernel/linker.ld']"
+      - name: Smoke boot x86_64 (UEFI + Limine)
+        run: cargo run -p boot --bin mkiso -- x86_64 target/x86_64-unknown-none/debug/nebulosa-kernel
+      - name: Smoke boot aarch64 (UEFI + Limine)
+        run: cargo run -p boot --bin mkiso -- aarch64 target/aarch64-unknown-none/debug/nebulosa-kernel

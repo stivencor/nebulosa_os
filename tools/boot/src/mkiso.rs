@@ -1,6 +1,7 @@
-//! Boot spike harness (NBL-9/NBL-7): builds a hybrid ISO with the Limine
-//! bootloader (via Docker/xorriso), installs the BIOS stages, boots it in
-//! QEMU and asserts the kernel's serial banner via log polling.
+//! Boot spike harness (NBL-9/NBL-7/NBL-11): builds a hybrid ISO with the
+//! Limine bootloader (native xorriso, Docker fallback), optionally installs
+//! the BIOS stages, boots it in QEMU and asserts the kernel's init sequence
+//! via log polling.
 //!
 //! Usage (from the workspace root):
 //!   mkiso x86_64  target/x86_64-unknown-none/debug/nebulosa-kernel
@@ -9,13 +10,17 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Terminal marker of the ordered init sequence (NBL-12).
 const BANNER: &str = "[ready]";
 const LOG_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
 
 fn copy(src: &Path, dst: &Path) {
     fs::copy(src, dst)
@@ -66,45 +71,97 @@ fn main() {
     )
     .expect("write limine.conf");
 
-    // 2. Build the hybrid ISO (xorriso inside Docker; Linux matches CI).
-    // canonicalize() yields a \\?\C:\ extended-length path that Docker rejects.
-    let ws_win = workspace
-        .canonicalize()
-        .expect("canonical workspace")
-        .to_str()
-        .expect("workspace is valid UTF-8")
-        .trim_start_matches(r"\\?\")
-        .to_string();
+    // 2. Build the hybrid ISO. Native xorriso when available (CI/Linux);
+    // Docker fallback for hosts without it (Windows dev box).
     let iso_name = iso.file_name().unwrap().to_str().unwrap();
-    let xorriso_cmd = format!(
-        "apk add -q xorriso && xorriso -as mkisofs -R -r -J -b limine-bios-cd.bin \
-         -no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus -apm-block-size 2048 \
-         --efi-boot limine-uefi-cd.bin -efi-boot-part --efi-boot-image --protective-msdos-label \
-         target/limine/iso-root/ -o target/limine/{iso_name}"
-    );
-    let build_status = Command::new("docker")
-        .arg("run")
-        .arg("--rm")
-        .arg("-v")
-        .arg(format!("{ws_win}:/work"))
-        .arg("-w")
-        .arg("/work")
-        .arg("alpine:3.20")
-        .arg("sh")
-        .arg("-c")
-        .arg(&xorriso_cmd)
+    let xorriso_args = [
+        "-as",
+        "mkisofs",
+        "-R",
+        "-r",
+        "-J",
+        "-b",
+        "limine-bios-cd.bin",
+        "-no-emul-boot",
+        "-boot-load-size",
+        "4",
+        "-boot-info-table",
+        "-hfsplus",
+        "-apm-block-size",
+        "2048",
+        "--efi-boot",
+        "limine-uefi-cd.bin",
+        "-efi-boot-part",
+        "--efi-boot-image",
+        "--protective-msdos-label",
+        "target/limine/iso-root/",
+        "-o",
+        &format!("target/limine/{iso_name}"),
+    ];
+    let native_xorriso = Command::new("xorriso")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
-        .expect("failed to run docker (xorriso)");
+        .is_ok();
+    let build_status = if native_xorriso {
+        Command::new("xorriso")
+            .args(xorriso_args)
+            .current_dir(&workspace)
+            .status()
+            .expect("failed to run xorriso")
+    } else {
+        // canonicalize() yields a \\?\C:\ extended-length path Docker rejects.
+        let ws_win = workspace
+            .canonicalize()
+            .expect("canonical workspace")
+            .to_str()
+            .expect("workspace is valid UTF-8")
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        let script = format!(
+            "apk add -q xorriso && xorriso {}",
+            xorriso_args
+                .iter()
+                .map(|a| shell_quote(a))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        Command::new("docker")
+            .arg("run")
+            .arg("--rm")
+            .arg("-v")
+            .arg(format!("{ws_win}:/work"))
+            .arg("-w")
+            .arg("/work")
+            .arg("alpine:3.20")
+            .arg("sh")
+            .arg("-c")
+            .arg(&script)
+            .status()
+            .expect("failed to run docker (xorriso)")
+    };
     assert!(build_status.success(), "xorriso ISO build failed");
 
-    // 3. Install Limine BIOS stages into the ISO (enables legacy boot too).
-    let limine_tool = limine_bin.join("limine-tool-windows-x86/limine.exe");
-    let install_status = Command::new(&limine_tool)
+    // 3. Install Limine BIOS stages (legacy boot). Best-effort: the UEFI
+    // smoke does not depend on it, and the Linux binary bundle ships no
+    // host tool (limine.c must be compiled there).
+    let limine_tool = if cfg!(windows) {
+        limine_bin.join("limine-tool-windows-x86/limine.exe")
+    } else {
+        limine_bin.join("limine")
+    };
+    if let Ok(install_status) = Command::new(&limine_tool)
         .arg("bios-install")
         .arg(&iso)
         .status()
-        .expect("failed to run limine.exe");
-    assert!(install_status.success(), "limine bios-install failed");
+    {
+        if !install_status.success() {
+            eprintln!("WARN: limine bios-install failed (UEFI smoke unaffected)");
+        }
+    } else {
+        eprintln!("WARN: limine host tool not available (UEFI smoke unaffected)");
+    }
 
     // 4. Boot the ISO in QEMU and poll the logs for the banner. Stale logs
     // from previous runs must go first (the banner check reads files).
@@ -113,8 +170,12 @@ fn main() {
     let _ = fs::remove_file(&console_log);
     let fw_dir = workspace.join("build/firmware/edk2-stable202611-r1-bin");
     let (qemu, mut cmd) = if arch == "x86_64" {
-        let qemu = env::var("QEMU_X86_64")
-            .unwrap_or_else(|_| r"C:\Program Files\QEMU\qemu-system-x86_64.exe".into());
+        let default = if cfg!(windows) {
+            r"C:\Program Files\QEMU\qemu-system-x86_64.exe"
+        } else {
+            "qemu-system-x86_64"
+        };
+        let qemu = env::var("QEMU_X86_64").unwrap_or_else(|_| default.into());
         let mut cmd = Command::new(&qemu);
         cmd.arg("-m")
             .arg("256")
@@ -134,8 +195,12 @@ fn main() {
             .arg("isa-debug-exit,iobase=0xf4,iosize=0x04");
         (qemu, cmd)
     } else {
-        let qemu = env::var("QEMU_AARCH64")
-            .unwrap_or_else(|_| r"C:\Program Files\QEMU\qemu-system-aarch64.exe".into());
+        let default = if cfg!(windows) {
+            r"C:\Program Files\QEMU\qemu-system-aarch64.exe"
+        } else {
+            "qemu-system-aarch64"
+        };
+        let qemu = env::var("QEMU_AARCH64").unwrap_or_else(|_| default.into());
         let mut cmd = Command::new(&qemu);
         cmd.arg("-M")
             .arg("virt")
