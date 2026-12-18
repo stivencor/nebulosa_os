@@ -23,11 +23,15 @@ pub enum FrameAllocError {
     Unaligned(PhysAddr),
     /// No usable memory in the boot map.
     NoUsableMemory,
+    /// reserve_range called with the reserved-range tracker full.
+    TooManyReservedRanges,
     /// The bitmap buffer is too small for the managed span.
     BitmapTooSmall {
         needed_words: usize,
         got_words: usize,
     },
+    /// reserve_range with `start > end`.
+    InvalidRange,
 }
 
 pub struct FrameBitmap<'a> {
@@ -41,6 +45,37 @@ pub struct FrameBitmap<'a> {
     reserved: u64,
     /// Frames handed out to the caller (does not include holes/overflow).
     allocated: u64,
+    /// Ranges reserved via `reserve_range` (bit=0 alone cannot distinguish
+    /// "reserved" from "caller-allocated"). Cap documented; the kernel carve
+    /// uses exactly one.
+    reserved_ranges: [Option<(u64, u64)>; 4],
+}
+
+/// Words needed to manage the usable span of `regions`.
+pub fn required_words(regions: &[MemoryRegion]) -> Result<usize, FrameAllocError> {
+    let (_, frames) = span_of(regions)?;
+    Ok(frames.div_ceil(64) as usize)
+}
+
+/// Address span `[base, base + frames * FRAME_SIZE)` managed for `regions`.
+fn span_of(regions: &[MemoryRegion]) -> Result<(PhysAddr, u64), FrameAllocError> {
+    let mut min: Option<u64> = None;
+    let mut max: Option<u64> = None;
+    for r in regions
+        .iter()
+        .filter(|r| r.kind == MemoryRegionType::Usable)
+    {
+        min = Some(min.map_or(r.start.0, |m: u64| m.min(r.start.0)));
+        max = Some(max.map_or(r.end().0, |m: u64| m.max(r.end().0)));
+    }
+    let (Some(min), Some(max)) = (min, max) else {
+        return Err(FrameAllocError::NoUsableMemory);
+    };
+    let frames = (max - min) / FRAME_SIZE;
+    if frames == 0 {
+        return Err(FrameAllocError::NoUsableMemory);
+    }
+    Ok((PhysAddr(min), frames))
 }
 
 impl<'a> FrameBitmap<'a> {
@@ -49,24 +84,7 @@ impl<'a> FrameBitmap<'a> {
         regions: &'a [MemoryRegion],
         bitmap: &'a mut [u64],
     ) -> Result<Self, FrameAllocError> {
-        let mut min: Option<u64> = None;
-        let mut max: Option<u64> = None;
-        for r in regions
-            .iter()
-            .filter(|r| r.kind == MemoryRegionType::Usable)
-        {
-            min = Some(min.map_or(r.start.0, |m: u64| m.min(r.start.0)));
-            max = Some(max.map_or(r.end().0, |m: u64| m.max(r.end().0)));
-        }
-        let (Some(min), Some(max)) = (min, max) else {
-            return Err(FrameAllocError::NoUsableMemory);
-        };
-
-        let base = PhysAddr(min);
-        let frames = (max - min) / FRAME_SIZE;
-        if frames == 0 {
-            return Err(FrameAllocError::NoUsableMemory);
-        }
+        let (base, frames) = span_of(regions)?;
         let needed_words = frames.div_ceil(64) as usize;
         if bitmap.len() < needed_words {
             return Err(FrameAllocError::BitmapTooSmall {
@@ -85,6 +103,7 @@ impl<'a> FrameBitmap<'a> {
             frames,
             reserved: 0,
             allocated: 0,
+            reserved_ranges: [None; 4],
         };
         // Usable frames start free (bit = 1). Holes and overflow bits stay 0.
         for r in regions
@@ -175,6 +194,53 @@ impl<'a> FrameBitmap<'a> {
         None
     }
 
+    /// Marks `[start, end)` as caller-allocated (e.g. the bitmap storage
+    /// carved from a usable region before the allocator existed). Errors on
+    /// unaligned/invalid ranges, frames outside the span, outside usable
+    /// regions, or frames that are not free.
+    pub fn reserve_range(&mut self, start: PhysAddr, end: PhysAddr) -> Result<(), FrameAllocError> {
+        if start.0 > end.0 {
+            return Err(FrameAllocError::InvalidRange);
+        }
+        if !start.0.is_multiple_of(FRAME_SIZE) || !end.0.is_multiple_of(FRAME_SIZE) {
+            return Err(FrameAllocError::Unaligned(start));
+        }
+        if start.0 < self.base.0 {
+            return Err(FrameAllocError::OutOfRange(start));
+        }
+        let last_idx = (end.0 - self.base.0) / FRAME_SIZE;
+        if last_idx > self.frames {
+            return Err(FrameAllocError::OutOfRange(end));
+        }
+        for idx in ((start.0 - self.base.0) / FRAME_SIZE)..last_idx {
+            let addr = PhysAddr(self.base.0 + idx * FRAME_SIZE);
+            let (wi, bit) = ((idx / 64) as usize, idx % 64);
+            let usable = self
+                .regions
+                .iter()
+                .any(|r| r.kind == MemoryRegionType::Usable && r.contains(addr));
+            if !usable {
+                return Err(FrameAllocError::NotAllocated);
+            }
+            if self.bitmap[wi] & (1 << bit) == 0 {
+                return Err(FrameAllocError::NotAllocated);
+            }
+        }
+        let count = (end.0 - start.0) / FRAME_SIZE;
+        for idx in ((start.0 - self.base.0) / FRAME_SIZE)..last_idx {
+            let (wi, bit) = ((idx / 64) as usize, idx % 64);
+            self.bitmap[wi] &= !(1 << bit);
+        }
+        self.allocated += count;
+        let slot = self
+            .reserved_ranges
+            .iter_mut()
+            .find(|s| s.is_none())
+            .ok_or(FrameAllocError::TooManyReservedRanges)?;
+        *slot = Some((start.0, end.0));
+        Ok(())
+    }
+
     /// Frees a previously allocated frame.
     pub fn free(&mut self, addr: PhysAddr) -> Result<(), FrameAllocError> {
         if !addr.0.is_multiple_of(FRAME_SIZE) {
@@ -195,6 +261,14 @@ impl<'a> FrameBitmap<'a> {
             .iter()
             .any(|r| r.kind == MemoryRegionType::Usable && r.contains(addr));
         if !usable {
+            return Err(FrameAllocError::NotAllocated);
+        }
+        // Frames reserved via reserve_range are kernel-owned forever.
+        if self
+            .reserved_ranges
+            .iter()
+            .any(|s| matches!(s, Some((s, e)) if addr.0 >= *s && addr.0 < *e))
+        {
             return Err(FrameAllocError::NotAllocated);
         }
         // Bit already 1 = free: never allocated by the caller.
@@ -401,5 +475,78 @@ mod tests {
         // Last frame address: base + 129 * 4096.
         alloc.free(PhysAddr(0x1000 + 129 * FRAME_SIZE)).unwrap();
         assert_eq!(alloc.alloc().unwrap(), PhysAddr(0x1000 + 129 * FRAME_SIZE));
+    }
+
+    #[test]
+    fn reserved_range_is_never_allocated_and_counts() {
+        // 4 frames; reserve the last 2 for kernel data.
+        let regions = [region(0x1000, 4 * FRAME_SIZE, USABLE)];
+        let mut buf = [0u64; 1];
+        let mut alloc = FrameBitmap::new(&regions, &mut buf).unwrap();
+        alloc
+            .reserve_range(PhysAddr(0x2000), PhysAddr(0x4000))
+            .unwrap();
+        assert_eq!(alloc.allocated_frames(), 2);
+        assert_eq!(alloc.free_frames(), 2);
+        // alloc skips the reserved frames.
+        assert_eq!(alloc.alloc().unwrap(), PhysAddr(0x1000));
+        // Frame 3 (0x4000) is after the reserved range and still free.
+        assert_eq!(alloc.alloc().unwrap(), PhysAddr(0x4000));
+        assert!(alloc.alloc().is_none());
+        // Double reserve is an error (frames no longer free).
+        assert_eq!(
+            alloc.reserve_range(PhysAddr(0x2000), PhysAddr(0x4000)),
+            Err(FrameAllocError::NotAllocated)
+        );
+        // Freeing a reserved frame is an error (caller never owned it).
+        assert_eq!(
+            alloc.free(PhysAddr(0x2000)),
+            Err(FrameAllocError::NotAllocated)
+        );
+    }
+
+    #[test]
+    fn reserve_range_validates_input() {
+        // usable | hole | usable → the hole sits INSIDE the managed span.
+        let regions = [
+            region(0x1000, 0x2000, USABLE),
+            region(0x3000, 0x1000, RESERVED),
+            region(0x4000, 0x1000, USABLE),
+        ];
+        let mut buf = [0u64; 1];
+        let mut alloc = FrameBitmap::new(&regions, &mut buf).unwrap();
+        // Inverted order.
+        assert_eq!(
+            alloc.reserve_range(PhysAddr(0x2000), PhysAddr(0x1000)),
+            Err(FrameAllocError::InvalidRange)
+        );
+        // Unaligned.
+        assert_eq!(
+            alloc.reserve_range(PhysAddr(0x1800), PhysAddr(0x2000)),
+            Err(FrameAllocError::Unaligned(PhysAddr(0x1800)))
+        );
+        // Outside the span (span = 0x1000..0x5000).
+        assert_eq!(
+            alloc.reserve_range(PhysAddr(0x5000), PhysAddr(0x6000)),
+            Err(FrameAllocError::OutOfRange(PhysAddr(0x6000)))
+        );
+        // Over a hole (inside the span, but not usable).
+        assert_eq!(
+            alloc.reserve_range(PhysAddr(0x3000), PhysAddr(0x4000)),
+            Err(FrameAllocError::NotAllocated)
+        );
+    }
+
+    #[test]
+    fn required_words_matches_bitmap_needs() {
+        let one_frame = [region(0x1000, FRAME_SIZE, USABLE)];
+        assert_eq!(required_words(&one_frame), Ok(1));
+        let sixty_five = [region(0x1000, 65 * FRAME_SIZE, USABLE)];
+        assert_eq!(required_words(&sixty_five), Ok(2));
+        let no_usable = [region(0x1000, FRAME_SIZE, RESERVED)];
+        assert_eq!(
+            required_words(&no_usable),
+            Err(FrameAllocError::NoUsableMemory)
+        );
     }
 }

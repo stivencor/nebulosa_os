@@ -13,7 +13,8 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const BANNER: &str = "Nebulosa OS boot OK";
+/// Terminal marker of the ordered init sequence (NBL-12).
+const BANNER: &str = "[ready]";
 const LOG_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn copy(src: &Path, dst: &Path) {
@@ -105,8 +106,11 @@ fn main() {
         .expect("failed to run limine.exe");
     assert!(install_status.success(), "limine bios-install failed");
 
-    // 4. Boot the ISO in QEMU and poll the serial log for the banner.
+    // 4. Boot the ISO in QEMU and poll the logs for the banner. Stale logs
+    // from previous runs must go first (the banner check reads files).
+    let console_log = workspace.join("target/limine/semihosting.log");
     let _ = fs::remove_file(&serial_log);
+    let _ = fs::remove_file(&console_log);
     let fw_dir = workspace.join("build/firmware/edk2-stable202611-r1-bin");
     let (qemu, mut cmd) = if arch == "x86_64" {
         let qemu = env::var("QEMU_X86_64")
@@ -169,8 +173,6 @@ fn main() {
         .arg("none");
 
     // The aarch64 spike console goes through semihosting → chardev file.
-    let console_log = workspace.join("target/limine/semihosting.log");
-
     let mut child: Child = cmd
         .spawn()
         .unwrap_or_else(|e| panic!("failed to start {qemu}: {e}"));
