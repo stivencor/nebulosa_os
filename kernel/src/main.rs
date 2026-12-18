@@ -217,34 +217,7 @@ fn kernel_main<W: Write>(port: &mut W) {
 mod arch {
     use super::kernel_main;
     use core::fmt::Write;
-    use uart_16550::backend::PioBackend;
-    use uart_16550::{Config, Uart16550Tty};
-    use x86_64::instructions::port::Port;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    #[repr(u32)]
-    pub enum QemuExitCode {
-        Success = 0x10,
-        Failed = 0x11,
-    }
-
-    pub fn exit_qemu(exit_code: QemuExitCode) -> ! {
-        // SAFETY: writing to QEMU's isa-debug-exit port (0xf4) is the
-        // documented deterministic shutdown mechanism for test kernels.
-        unsafe {
-            let mut port = Port::new(0xf4);
-            port.write(exit_code as u32);
-        }
-        loop {
-            core::hint::spin_loop();
-        }
-    }
-
-    pub fn serial() -> Uart16550Tty<PioBackend> {
-        // SAFETY: COM1 (0x3F8) always exists on the QEMU reference machine
-        // (q35); the default config is the 115200 8N1 the emulator provides.
-        unsafe { Uart16550Tty::new_port(0x3F8, Config::default()) }.expect("valid COM1 port")
-    }
+    use nebulosa_x86_64::{exit_qemu, interrupts, serial, QemuExitCode};
 
     /// This function is called on panic (x86_64 build).
     #[panic_handler]
@@ -256,8 +229,13 @@ mod arch {
     #[no_mangle]
     pub extern "C" fn _start() -> ! {
         let mut port = serial();
-        let _ = writeln!(port, "Nebulosa OS x86_64 boot OK (NBL-4, hal::BootInfo)");
+        let _ = writeln!(port, "Nebulosa OS x86_64 boot OK (hal::BootInfo)");
+        interrupts::init();
         kernel_main(&mut port);
+        // NBL-16 smoke: a deliberate int3 must be handled by the IDT and
+        // execution continues right past it.
+        nebulosa_x86_64::trigger_breakpoint();
+        let _ = writeln!(port, "[int] breakpoint smoke passed");
         exit_qemu(QemuExitCode::Success);
     }
 }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "hal", "tools/boot"]
+members = ["kernel", "hal", "architectures/x86_64", "tools/boot"]
 
 [workspace.package]
 edition = "2021"
