@@ -12,6 +12,7 @@
 
 pub mod interrupts;
 pub mod serial;
+pub mod timer;
 
 use core::fmt::Write;
 pub use serial::serial;

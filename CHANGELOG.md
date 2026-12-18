@@ -28,3 +28,6 @@ Versionado: [SemVer](https://semver.org/lang/es/) — ver `project/RELEASE_POLIC
 - Fase 4 (NBL-16, en curso): crate `architectures/x86_64` (serial/exit/IDT
   con `abi_x86_interrupt`); handlers breakpoint/divide/page-fault/GPF;
   smoke de breakpoint deliberado manejado y continúa.
+- Fase 4 (NBL-15, en curso): timer PIT ~100 Hz con PIC remapeado y IRQ0;
+  smoke de ticks en el boot x86_64. Requiere deshabilitar el local APIC que
+  el firmware UEFI deja con LVT LINT0 enmascarado (evidencia `qemu -d int`).

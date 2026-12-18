@@ -16,8 +16,14 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     idt.page_fault.set_handler_fn(page_fault_handler);
     idt.general_protection_fault
         .set_handler_fn(general_protection_fault_handler);
+    // IRQ0 (remapped to vector 32): the PIT tick.
+    idt[crate::timer::TIMER_VECTOR as u8].set_handler_fn(timer_handler);
     idt
 });
+
+extern "x86-interrupt" fn timer_handler(_stack_frame: InterruptStackFrame) {
+    super::timer::timer_handler();
+}
 
 /// Loads the IDT. Call once during arch init.
 pub fn init() {

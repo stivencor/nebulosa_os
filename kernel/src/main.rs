@@ -209,8 +209,6 @@ fn kernel_main<W: Write>(port: &mut W) {
         frames.allocated_frames(),
         frames.free_frames()
     );
-
-    let _ = writeln!(port, "[ready]");
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -232,10 +230,15 @@ mod arch {
         let _ = writeln!(port, "Nebulosa OS x86_64 boot OK (hal::BootInfo)");
         interrupts::init();
         kernel_main(&mut port);
+        // NBL-15 smoke: IRQ0 ticks at ~100 Hz.
+        nebulosa_x86_64::timer::init();
+        let ticks = nebulosa_x86_64::timer::wait_ticks(5);
+        let _ = writeln!(port, "[timer] {} ticks elapsed (~{} ms)", ticks, ticks * 10);
         // NBL-16 smoke: a deliberate int3 must be handled by the IDT and
         // execution continues right past it.
         nebulosa_x86_64::trigger_breakpoint();
         let _ = writeln!(port, "[int] breakpoint smoke passed");
+        let _ = writeln!(port, "[ready]");
         exit_qemu(QemuExitCode::Success);
     }
 }
@@ -340,6 +343,7 @@ mod arch {
         let mut port = Console::new();
         let _ = writeln!(port, "Nebulosa OS aarch64 boot OK (NBL-7, hal::BootInfo)");
         kernel_main(&mut port);
+        let _ = writeln!(port, "[ready]");
         exit(0)
     }
 }
