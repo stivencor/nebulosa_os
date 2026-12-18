@@ -9,7 +9,6 @@ nebulosa-hal = { path = "../hal" }
 # Boot path: Limine (ADR-0002), arch-agnostic protocol.
 limine = "0.6"
 
-# x86_64-only pieces (port I/O for the QEMU spike harness).
+# x86_64-only pieces (arch crate owns all register access, ADR-0003).
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-uart_16550 = "0.8"
-x86_64 = "0.15"
+nebulosa-x86_64 = { path = "../architectures/x86_64" }

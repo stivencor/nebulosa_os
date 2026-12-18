@@ -22,3 +22,9 @@ Versionado: [SemVer](https://semver.org/lang/es/) — ver `project/RELEASE_POLIC
 - Fase 2 (NBL-7): boot AArch64 verificado en QEMU (`virt` + AAVMF + Limine
   BOOTAA64.EFI), misma `hal::BootInfo`; consola de spike por semihosting y
   salida determinista (la PL011 real requiere page tables propias, Fase 3+).
+- Fase 3 (NBL-13/12/11): frame allocator bitmap (19 tests host), init del
+  kernel ordenado `[boot]→[mem]→[ready]` con allocator sobre memoria real, y
+  smoke QEMU automático por arquitectura en CI.
+- Fase 4 (NBL-16, en curso): crate `architectures/x86_64` (serial/exit/IDT
+  con `abi_x86_interrupt`); handlers breakpoint/divide/page-fault/GPF;
+  smoke de breakpoint deliberado manejado y continúa.

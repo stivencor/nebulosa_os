@@ -18,14 +18,14 @@ jobs:
           components: "rustfmt,clippy,llvm-tools,rust-src"
       - name: Format
         run: cargo fmt --all -- --check
-      - name: Clippy kernel+hal (x86_64)
-        run: cargo clippy -p nebulosa-kernel -p nebulosa-hal --target x86_64-unknown-none -- -D warnings
+      - name: Clippy kernel+hal+x86_64-arch (x86_64)
+        run: cargo clippy -p nebulosa-kernel -p nebulosa-hal -p nebulosa-x86_64 --target x86_64-unknown-none -- -D warnings
       - name: Clippy kernel+hal (AArch64)
         run: cargo clippy -p nebulosa-kernel -p nebulosa-hal --target aarch64-unknown-none -- -D warnings
       - name: Clippy host tools (boot)
         run: cargo clippy -p boot -- -D warnings
-      - name: Check kernel+hal (x86_64)
-        run: cargo check -p nebulosa-kernel -p nebulosa-hal --target x86_64-unknown-none
+      - name: Check kernel+hal+x86_64-arch (x86_64)
+        run: cargo check -p nebulosa-kernel -p nebulosa-hal -p nebulosa-x86_64 --target x86_64-unknown-none
       - name: Check kernel+hal (AArch64)
         run: cargo check -p nebulosa-kernel -p nebulosa-hal --target aarch64-unknown-none
       - name: Check host tools (boot)
