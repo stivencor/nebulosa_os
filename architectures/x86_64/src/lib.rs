@@ -10,6 +10,7 @@
 // the feature that justifies the pinned nightly toolchain).
 #![feature(abi_x86_interrupt)]
 
+pub mod context;
 pub mod interrupts;
 pub mod paging;
 pub mod serial;
