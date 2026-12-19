@@ -232,17 +232,19 @@ fn kernel_main<W: Write>(port: &mut W) {
         }
     }
 
-    // ---- [paging] NBL-21 smoke (aarch64): DISABLED while the mapping
-    // investigation is open (data abort → halt breaks the boot smoke).
-    // TODO(NBL-21): re-enable once the TTBR1 walk is understood. Next step:
-    // scan the kernel's L2 table from a HIGH index (the L2-attach attempt
-    // picked slot 1 = 0xffffffff80200000, which the kernel already maps).
+    // ---- [paging] NBL-21 smoke (aarch64): map a fresh frame via the
+    // kernel's L2 table (high slot) and verify the pattern.
     #[cfg(target_arch = "aarch64")]
-    {
-        let _ = writeln!(port, "[paging] skipped (NBL-21 in progress)");
+    match nebulosa_aarch64::paging::map_and_verify(hhdm_offset, &mut frames) {
+        Ok((_va, _value)) => {
+            let _ = writeln!(port, "[paging] smoke passed (see details above)");
+        }
+        Err(e) => {
+            let _ = writeln!(port, "[paging] FAIL: {e:?}");
+        }
     }
     #[cfg(target_arch = "aarch64")]
-    let _ = (&hhdm_offset, &mut frames); // keep locals for the re-enable
+    let _ = (&hhdm_offset, &mut frames);
 }
 
 #[cfg(target_arch = "x86_64")]

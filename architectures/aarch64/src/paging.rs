@@ -103,9 +103,11 @@ pub fn map_and_verify(
         }
     }
 
-    // 1. Find an empty L2 slot (each covers 2 MiB of VA space).
+    // 1. Find an empty L2 slot (each covers 2 MiB of VA space). Scan from a
+    // HIGH index: the kernel's own sections occupy the low slots (evidence:
+    // slot 1 = 0xffffffff80200000 was already mapped).
     let mut slot: Option<usize> = None;
-    for i in 0..512 {
+    for i in (64..512).rev() {
         // SAFETY: l2 is a live table page; reads have no side effects.
         unsafe {
             if l2.add(i).read_volatile() == 0 {
