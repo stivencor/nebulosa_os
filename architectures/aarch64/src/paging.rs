@@ -80,6 +80,29 @@ pub fn map_and_verify(
     }
     let l2 = (hhdm + l2_phys) as *mut u64;
 
+    // EVIDENCE DUMP: root table is 16KB (2048 entries, TG1=16K decoded from
+    // TCR). Dump non-zero entries and the granule bits for the record.
+    let mut dbuf = [0u8; 32];
+    let mut tcr: u64 = 0;
+    // SAFETY: system register read, no side effects.
+    unsafe { asm!("mrs {}, tcr_el1", out(reg) tcr, options(nostack)) };
+    console::log("[paging] TCR TG1=");
+    console::log(fmt_hex((tcr >> 30) & 3, &mut dbuf));
+    console::log(" T1SZ=");
+    console::log(fmt_hex((tcr >> 16) & 0x3F, &mut dbuf));
+    console::log("\n");
+    for i in 0..2048 {
+        // SAFETY: root table reads, no side effects.
+        let e = unsafe { l2.add(i).read_volatile() };
+        if e != 0 {
+            console::log("[paging] root[");
+            console::log(fmt_hex(i as u64, &mut dbuf));
+            console::log("] = ");
+            console::log(fmt_hex(e, &mut dbuf));
+            console::log("\n");
+        }
+    }
+
     // 1. Find an empty L2 slot (each covers 2 MiB of VA space).
     let mut slot: Option<usize> = None;
     for i in 0..512 {

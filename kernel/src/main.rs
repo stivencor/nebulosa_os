@@ -234,7 +234,9 @@ fn kernel_main<W: Write>(port: &mut W) {
 
     // ---- [paging] NBL-21 smoke (aarch64): DISABLED while the mapping
     // investigation is open (data abort → halt breaks the boot smoke).
-    // TODO(NBL-21): re-enable once the TTBR1 walk is understood.
+    // TODO(NBL-21): re-enable once the TTBR1 walk is understood. Next step:
+    // scan the kernel's L2 table from a HIGH index (the L2-attach attempt
+    // picked slot 1 = 0xffffffff80200000, which the kernel already maps).
     #[cfg(target_arch = "aarch64")]
     {
         let _ = writeln!(port, "[paging] skipped (NBL-21 in progress)");
