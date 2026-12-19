@@ -216,6 +216,93 @@ fn kernel_main<W: Write>(port: &mut W) {
         frames.free_frames()
     );
 
+    // ---- [threads] NBL-22 smoke (x86_64): two kernel threads alternate
+    // cooperatively via switch_to; the log must show strict alternation.
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Static stacks in .bss, kernel-lifetime; entries are valid
+        // kernel-code pointers.
+        {
+            static mut STACK_A: [u8; 16 * 1024] = [0; 16 * 1024];
+            static mut STACK_B: [u8; 16 * 1024] = [0; 16 * 1024];
+            static mut CTX_A: Option<nebulosa_x86_64::context::Context> = None;
+            static mut CTX_B: Option<nebulosa_x86_64::context::Context> = None;
+            static mut CTX_BOOT: Option<nebulosa_x86_64::context::Context> = None;
+
+            extern "C" fn thread_a() {
+                let mut port = nebulosa_x86_64::serial::serial();
+                for i in 0..4 {
+                    let _ = writeln!(port, "[thread-a] {}", i);
+                    unsafe {
+                        *core::ptr::addr_of_mut!(THREAD_TICKS_A) += 1;
+                    }
+                    // SAFETY: static mut contexts, single-core spike.
+                    unsafe {
+                        let a = (*core::ptr::addr_of_mut!(CTX_A)).as_mut().unwrap();
+                        let b = (*core::ptr::addr_of_mut!(CTX_B)).as_mut().unwrap();
+                        nebulosa_x86_64::context::switch_to(a, b);
+                    }
+                }
+                // A finishes last: hand control back to the boot context.
+                // SAFETY: static mut, single-core spike.
+                unsafe {
+                    let a = (*core::ptr::addr_of_mut!(CTX_A)).as_mut().unwrap();
+                    let boot = (*core::ptr::addr_of_mut!(CTX_BOOT)).as_mut().unwrap();
+                    nebulosa_x86_64::context::switch_to(a, boot);
+                }
+            }
+
+            extern "C" fn thread_b() {
+                let mut port = nebulosa_x86_64::serial::serial();
+                for i in 0..4 {
+                    let _ = writeln!(port, "[thread-b] {}", i);
+                    unsafe {
+                        *core::ptr::addr_of_mut!(THREAD_TICKS_B) += 1;
+                    }
+                    // SAFETY: static mut, single-core spike.
+                    unsafe {
+                        let a = (*core::ptr::addr_of_mut!(CTX_A)).as_mut().unwrap();
+                        let b = (*core::ptr::addr_of_mut!(CTX_B)).as_mut().unwrap();
+                        nebulosa_x86_64::context::switch_to(b, a);
+                    }
+                }
+                // B is never resumed after its last switch to A (A hands the
+                // boot back); this loop just keeps B from returning to garbage.
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+
+            static mut THREAD_TICKS_A: u64 = 0;
+            static mut THREAD_TICKS_B: u64 = 0;
+
+            // SAFETY: static stacks in .bss, kernel-lifetime; entries valid.
+            unsafe {
+                let stack_a: &'static mut [u8] = &mut *core::ptr::addr_of_mut!(STACK_A);
+                let stack_b: &'static mut [u8] = &mut *core::ptr::addr_of_mut!(STACK_B);
+                let ta = nebulosa_x86_64::context::Thread::spawn(stack_a, thread_a);
+                let tb = nebulosa_x86_64::context::Thread::spawn(stack_b, thread_b);
+                *core::ptr::addr_of_mut!(CTX_A) = Some(ta.context);
+                *core::ptr::addr_of_mut!(CTX_B) = Some(tb.context);
+                *core::ptr::addr_of_mut!(CTX_BOOT) =
+                    Some(nebulosa_x86_64::context::Context { saved_rsp: 0 });
+
+                // Bootstrap: switch from the boot context into thread A.
+                nebulosa_x86_64::context::switch_to(
+                    (*core::ptr::addr_of_mut!(CTX_BOOT)).as_mut().unwrap(),
+                    (*core::ptr::addr_of_mut!(CTX_A)).as_mut().unwrap(),
+                );
+                let ticks_a = *core::ptr::addr_of_mut!(THREAD_TICKS_A);
+                let ticks_b = *core::ptr::addr_of_mut!(THREAD_TICKS_B);
+                let _ = writeln!(
+                    port,
+                    "[threads] done, alternations: a={} b={}",
+                    ticks_a, ticks_b
+                );
+            }
+        }
+    }
+
     // ---- [paging] NBL-19 smoke (x86_64): map a fresh frame (W^X), write a
     // pattern through the new VA, verify, unmap + free.
     #[cfg(target_arch = "x86_64")]
