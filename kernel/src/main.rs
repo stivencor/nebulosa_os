@@ -215,6 +215,22 @@ fn kernel_main<W: Write>(port: &mut W) {
         frames.allocated_frames(),
         frames.free_frames()
     );
+
+    // ---- [paging] NBL-19 smoke (x86_64): map a fresh frame (W^X), write a
+    // pattern through the new VA, verify, unmap + free.
+    #[cfg(target_arch = "x86_64")]
+    match nebulosa_x86_64::paging::map_and_verify(hhdm_offset, &mut frames) {
+        Ok((va, value)) => {
+            let _ = writeln!(
+                port,
+                "[paging] OK: wrote and verified {:#x} at VA {:#x}",
+                value, va
+            );
+        }
+        Err(e) => {
+            nebulosa_x86_64::paging::log_error(port, &e);
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

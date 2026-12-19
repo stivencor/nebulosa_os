@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+hal = { package = "nebulosa-hal", path = "../../hal" }
 uart_16550 = "0.8"
 spin = "0.9"
 x86_64 = "0.15"
