@@ -135,6 +135,11 @@ impl<'a> FrameBitmap<'a> {
                 this.mark_range(start, end);
             }
         }
+        // The null frame (physical page 0) is never usable: it overlaps
+        // firmware structures on aarch64 and null dereferences everywhere.
+        if base.0 < 0x1000 {
+            this.mark_range(base.0, 0x1000);
+        }
         this.reserved = frames - this.count_free_in_span();
         Ok(this)
     }

@@ -231,6 +231,17 @@ fn kernel_main<W: Write>(port: &mut W) {
             nebulosa_x86_64::paging::log_error(port, &e);
         }
     }
+
+    // ---- [paging] NBL-21 smoke (aarch64): same verification over TTBR1.
+    #[cfg(target_arch = "aarch64")]
+    match nebulosa_aarch64::paging::map_and_verify(hhdm_offset, &mut frames) {
+        Ok((_va, _value)) => {
+            let _ = writeln!(port, "[paging] smoke passed (see details above)");
+        }
+        Err(e) => {
+            let _ = writeln!(port, "[paging] FAIL: {e:?}");
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
