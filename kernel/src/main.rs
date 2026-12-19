@@ -9,7 +9,7 @@
 #![no_main]
 
 use core::fmt::Write;
-use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest};
+use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest, StackSizeRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 use nebulosa_hal::boot::{
     BootInfo, FramebufferInfo, MemoryRegion, MemoryRegionType, PhysAddr, PixelFormat,
@@ -33,6 +33,12 @@ static MEMMAP_REQ: MemmapRequest = MemmapRequest::new();
 #[used]
 #[link_section = ".limine_requests"]
 static FB_REQ: FramebufferRequest = FramebufferRequest::new();
+// NBL-17: the default Limine stack is too small for kernel_main's ~6 KiB
+// regions buffer plus exception frames — the sync stub data-aborted one page
+// past the mapped stack (FAR=0x80041000, ESR 0x96000047).
+#[used]
+#[link_section = ".limine_requests"]
+static STACK_SIZE_REQ: StackSizeRequest = StackSizeRequest::new(256 * 1024);
 #[used]
 #[link_section = ".limine_requests_end_marker"]
 static END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
@@ -247,87 +253,25 @@ mod arch {
 mod arch {
     use super::kernel_main;
     use core::fmt::Write;
+    use nebulosa_aarch64::{console::Console, exceptions};
 
-    /// Spike console via QEMU semihosting: the Limine HHDM (0xffff0000…)
-    /// maps only RAM, so PL011 MMIO faults until the kernel manages its own
-    /// page tables (Fase 3+). Semihosting is an HLT trap handled by QEMU,
-    /// independent of page tables.
-    const SYS_WRITE0: u64 = 0x04;
-    const SYS_EXIT: u64 = 0x18;
-    const ADP_STOPPED_APPLICATION_EXIT: u64 = 0x20026;
-
-    fn semihosting_call(op: u64, arg: u64) -> u64 {
-        // SAFETY: HLT #0xF000 is the A64 semihosting trap; QEMU handles it
-        // with -semihosting-config enabled and performs no memory access.
+    /// Deterministic exit via semihosting SYS_EXIT (handled by QEMU).
+    fn exit(status: u32) -> ! {
+        const SYS_EXIT: u64 = 0x18;
+        const ADP_STOPPED_APPLICATION_EXIT: u64 = 0x20026;
+        let block = [ADP_STOPPED_APPLICATION_EXIT, status as u64];
+        // SAFETY: block outlives the call; QEMU reads it synchronously.
         unsafe {
-            let ret;
             core::arch::asm!(
                 "hlt #0xF000",
-                in("w0") op as u32,
-                in("x1") arg,
-                lateout("x0") ret,
+                in("w0") SYS_EXIT as u32,
+                in("x1") core::ptr::from_ref(&block).cast::<u8>(),
                 options(nostack)
             );
-            ret
         }
-    }
-
-    /// One-shot semihosting print (used by future spike diagnostics).
-    #[expect(dead_code)]
-    fn write0(s: &str) {
-        let mut buf = [0u8; 512];
-        let n = s.len().min(buf.len() - 1);
-        buf[..n].copy_from_slice(&s.as_bytes()[..n]);
-        semihosting_call(SYS_WRITE0, core::ptr::from_ref(&buf).cast::<u8>() as u64);
-    }
-
-    fn exit(status: u32) -> ! {
-        let block = [ADP_STOPPED_APPLICATION_EXIT, status as u64];
-        semihosting_call(SYS_EXIT, core::ptr::from_ref(&block).cast::<u8>() as u64);
         loop {
             // SAFETY: wfe is a harmless wait-for-event hint on aarch64.
             unsafe { core::arch::asm!("wfe", options(nostack)) };
-        }
-    }
-
-    struct Console {
-        buf: [u8; 512],
-        len: usize,
-    }
-
-    impl Console {
-        const fn new() -> Self {
-            Self {
-                buf: [0; 512],
-                len: 0,
-            }
-        }
-
-        fn flush(&mut self) {
-            if self.len > 0 {
-                self.buf[self.len] = 0;
-                semihosting_call(
-                    SYS_WRITE0,
-                    core::ptr::from_ref(&self.buf).cast::<u8>() as u64,
-                );
-                self.len = 0;
-            }
-        }
-    }
-
-    impl Write for Console {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            for b in s.bytes() {
-                if self.len >= self.buf.len() - 1 {
-                    self.flush();
-                }
-                self.buf[self.len] = b;
-                self.len += 1;
-                if b == b'\n' {
-                    self.flush();
-                }
-            }
-            Ok(())
         }
     }
 
@@ -341,7 +285,21 @@ mod arch {
     #[no_mangle]
     pub extern "C" fn _start() -> ! {
         let mut port = Console::new();
-        let _ = writeln!(port, "Nebulosa OS aarch64 boot OK (NBL-7, hal::BootInfo)");
+        let _ = writeln!(port, "Nebulosa OS aarch64 boot OK (hal::BootInfo)");
+        let entry_sp: u64;
+        // SAFETY: system register read, no side effects.
+        unsafe { core::arch::asm!("mov {}, sp", out(reg) entry_sp, options(nostack)) };
+        let _ = writeln!(port, "[boot] entry sp = {:#x}", entry_sp);
+        exceptions::init();
+        // NBL-17 smoke (before kernel_main to isolate the stack anomaly):
+        // a deliberate BRK must be handled by the vector table and execution
+        // continues right past it.
+        exceptions::trigger_breakpoint();
+        let _ = writeln!(
+            port,
+            "[int] breakpoint smoke passed ({} handled)",
+            exceptions::sync_handled()
+        );
         kernel_main(&mut port);
         let _ = writeln!(port, "[ready]");
         exit(0)

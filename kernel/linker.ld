@@ -14,19 +14,28 @@ SECTIONS {
         KEEP(*(.limine_requests_end_marker))
     }
 
-    .text : ALIGN(4K) {
+    /* AArch64 VBAR_EL1 requires 2 KiB alignment. This output section must
+     * precede the generic .text rule — linker scripts match first-wins and
+     * `.text.*` would otherwise swallow `.text.exceptions`. */
+    .text.exceptions : ALIGN(0x10000) {
+        KEEP(*(.text.exceptions))
+    }
+
+    /* Limine's AArch64 ELF loader rejects PHDRs with different permissions
+     * sharing a 64 KiB page: every permission change aligns to 0x10000. */
+    .text : ALIGN(0x10000) {
         *(.text .text.*)
     }
 
-    .rodata : ALIGN(4K) {
+    .rodata : ALIGN(0x10000) {
         *(.rodata .rodata.*)
     }
 
-    .data : ALIGN(4K) {
+    .data : ALIGN(0x10000) {
         *(.data .data.*)
     }
 
-    .bss : ALIGN(4K) {
+    .bss : ALIGN(0x10000) {
         *(.bss .bss.*)
         *(COMMON)
     }

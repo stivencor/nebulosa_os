@@ -31,3 +31,8 @@ Versionado: [SemVer](https://semver.org/lang/es/) — ver `project/RELEASE_POLIC
 - Fase 4 (NBL-15, en curso): timer PIT ~100 Hz con PIC remapeado y IRQ0;
   smoke de ticks en el boot x86_64. Requiere deshabilitar el local APIC que
   el firmware UEFI deja con LVT LINT0 enmascarado (evidencia `qemu -d int`).
+- Fase 4 (NBL-17, en curso): crate `architectures/aarch64` (consola + vector
+  table EL1 propia); smoke BRK manejado con continuación en aarch64. Descubrimientos
+  documentados: SPSel=0 al entrar (vectores por fila SP0), SP_EL1 diminuto de
+  Limine (stack de excepción estático propio), FP/SIMD deshabilitado por el
+  firmware (CPACR_EL1) y PHDRs de 64K sin permisos mixtos en el loader AArch64.
