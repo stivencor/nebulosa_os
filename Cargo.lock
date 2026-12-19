@@ -61,6 +61,7 @@ dependencies = [
 name = "nebulosa-x86_64"
 version = "0.1.0"
 dependencies = [
+ "nebulosa-hal",
  "spin",
  "uart_16550",
  "x86_64",

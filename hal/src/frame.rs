@@ -13,6 +13,25 @@ use crate::boot::{MemoryRegion, MemoryRegionType, PhysAddr};
 /// Frame size managed by this allocator.
 pub const FRAME_SIZE: u64 = 4096;
 
+/// Arch-agnostic frame source used by the paging implementations (the
+/// arch crates adapt this to their mapper's frame-allocator trait).
+pub trait PhysicalFrameAllocator {
+    /// Allocates the next free frame, if any.
+    fn alloc_frame(&mut self) -> Option<PhysAddr>;
+    /// Returns a previously allocated frame to the free set.
+    fn free_frame(&mut self, addr: PhysAddr) -> Result<(), FrameAllocError>;
+}
+
+impl PhysicalFrameAllocator for FrameBitmap<'_> {
+    fn alloc_frame(&mut self) -> Option<PhysAddr> {
+        self.alloc()
+    }
+
+    fn free_frame(&mut self, addr: PhysAddr) -> Result<(), FrameAllocError> {
+        self.free(addr)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameAllocError {
     /// Free request for a frame that is not currently allocated.
