@@ -36,3 +36,8 @@ Versionado: [SemVer](https://semver.org/lang/es/) — ver `project/RELEASE_POLIC
   documentados: SPSel=0 al entrar (vectores por fila SP0), SP_EL1 diminuto de
   Limine (stack de excepción estático propio), FP/SIMD deshabilitado por el
   firmware (CPACR_EL1) y PHDRs de 64K sin permisos mixtos en el loader AArch64.
+- Fase 5 (NBL-20/19, en curso): heap del kernel first-fit (29 tests host) y
+  paginación x86_64 verificada en QEMU (mapeo W^X de páginas nuevas vía CR3+HHDM).
+- Fase 5 (NBL-21, en curso): paginación AArch64 en investigación — walk de
+  tablas implementado, cadena persistente verificada, mapeo pendiente del
+  decode exacto del esquema de traducción de Limine (T1SZ=17, documentado).

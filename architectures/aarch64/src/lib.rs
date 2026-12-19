@@ -8,3 +8,4 @@
 
 pub mod console;
 pub mod exceptions;
+pub mod paging;

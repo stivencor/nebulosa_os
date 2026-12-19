@@ -20,6 +20,9 @@ pub trait PhysicalFrameAllocator {
     fn alloc_frame(&mut self) -> Option<PhysAddr>;
     /// Returns a previously allocated frame to the free set.
     fn free_frame(&mut self, addr: PhysAddr) -> Result<(), FrameAllocError>;
+    /// Allocates `count` consecutive free frames aligned to `align_frames`,
+    /// if a run exists (for block/large-page mappings).
+    fn alloc_contiguous_aligned(&mut self, count: u64, align_frames: u64) -> Option<PhysAddr>;
 }
 
 impl PhysicalFrameAllocator for FrameBitmap<'_> {
@@ -29,6 +32,10 @@ impl PhysicalFrameAllocator for FrameBitmap<'_> {
 
     fn free_frame(&mut self, addr: PhysAddr) -> Result<(), FrameAllocError> {
         self.free(addr)
+    }
+
+    fn alloc_contiguous_aligned(&mut self, count: u64, align_frames: u64) -> Option<PhysAddr> {
+        FrameBitmap::alloc_contiguous_aligned(self, count, align_frames)
     }
 }
 
@@ -135,6 +142,11 @@ impl<'a> FrameBitmap<'a> {
                 this.mark_range(start, end);
             }
         }
+        // The null frame (physical page 0) is never usable: it overlaps
+        // firmware structures on aarch64 and null dereferences everywhere.
+        if base.0 < 0x1000 {
+            this.mark_range(base.0, 0x1000);
+        }
         this.reserved = frames - this.count_free_in_span();
         Ok(this)
     }
@@ -189,25 +201,44 @@ impl<'a> FrameBitmap<'a> {
 
     /// Allocates `count` consecutive free frames, if a run exists.
     pub fn alloc_contiguous(&mut self, count: u64) -> Option<PhysAddr> {
-        if count == 0 || count > self.free_frames() {
+        self.alloc_contiguous_aligned(count, 1)
+    }
+
+    /// Allocates `count` consecutive free frames starting at an index that is
+    /// a multiple of `align_frames` (for block/large-page alignments), if a
+    /// run exists. First-fit over aligned candidate starts.
+    pub fn alloc_contiguous_aligned(&mut self, count: u64, align_frames: u64) -> Option<PhysAddr> {
+        if count == 0 || align_frames == 0 || count > self.free_frames() {
             return None;
         }
-        let mut run = 0u64;
-        for idx in 0..self.frames {
+        let is_free = |idx: u64| -> bool {
             let (wi, bit) = ((idx / 64) as usize, idx % 64);
-            if (self.bitmap[wi] >> bit) & 1 == 0 {
-                run = 0;
+            (self.bitmap[wi] >> bit) & 1 == 1
+        };
+        let mut s = 0u64;
+        while s + count <= self.frames {
+            if !s.is_multiple_of(align_frames) {
+                s += 1;
                 continue;
             }
-            run += 1;
-            if run == count {
-                let start_idx = idx + 1 - count;
-                for i in start_idx..=idx {
+            // Check the run; on a blocked frame, resume past it.
+            let mut ok = true;
+            let mut i = s;
+            while i < s + count {
+                if !is_free(i) {
+                    ok = false;
+                    s = i + 1;
+                    break;
+                }
+                i += 1;
+            }
+            if ok {
+                for i in s..s + count {
                     let (wi, bit) = ((i / 64) as usize, i % 64);
                     self.bitmap[wi] &= !(1 << bit);
                 }
                 self.allocated += count;
-                return Some(PhysAddr(self.base.0 + start_idx * FRAME_SIZE));
+                return Some(PhysAddr(self.base.0 + s * FRAME_SIZE));
             }
         }
         None
@@ -479,6 +510,23 @@ mod tests {
             FrameBitmap::new(&regions, &mut buf),
             Err(FrameAllocError::NoUsableMemory)
         ));
+    }
+
+    #[test]
+    fn alloc_contiguous_aligned_skips_to_alignment() {
+        // 1025 frames; frame 0 burned. The first 512-frame ALIGNED run starts
+        // at frame 512 (a multiple of 512). The region base is 2 MiB-aligned
+        // so the returned physical address is 2 MiB-aligned too.
+        let regions = [region(0x200000, 1025 * FRAME_SIZE, USABLE)];
+        let mut buf = [0u64; 32];
+        let mut alloc = FrameBitmap::new(&regions, &mut buf).unwrap();
+        // Burn frame 0 so index 0 can't serve an aligned 512-run.
+        assert!(alloc.alloc().is_some());
+        // 512-frame aligned run: physical address must be 2 MiB-aligned.
+        let base = alloc
+            .alloc_contiguous_aligned(512, 512)
+            .expect("aligned run available");
+        assert_eq!(base.0 % (512 * FRAME_SIZE), 0);
     }
 
     #[test]
