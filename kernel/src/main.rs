@@ -291,15 +291,16 @@ mod arch {
         unsafe { core::arch::asm!("mov {}, sp", out(reg) entry_sp, options(nostack)) };
         let _ = writeln!(port, "[boot] entry sp = {:#x}", entry_sp);
         exceptions::init();
-        kernel_main(&mut port);
-        // NBL-17 smoke: a deliberate BRK must be handled by the vector table
-        // and execution continues right past it.
+        // NBL-17 smoke (before kernel_main to isolate the stack anomaly):
+        // a deliberate BRK must be handled by the vector table and execution
+        // continues right past it.
         exceptions::trigger_breakpoint();
         let _ = writeln!(
             port,
             "[int] breakpoint smoke passed ({} handled)",
             exceptions::sync_handled()
         );
+        kernel_main(&mut port);
         let _ = writeln!(port, "[ready]");
         exit(0)
     }

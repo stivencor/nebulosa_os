@@ -15,7 +15,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// ESR_EL1.EC for a BRK instruction (AArch64).
 const EC_BRK: u64 = 0x3C;
 
-static SYNC_HANDLED: AtomicU64 = AtomicU64::new(0);
+// Both are `static mut` so they land in .bss (writable): non-mut zeroed
+// statics go to .rodata and the stubs/handlers must write them.
+// SAFETY (crate-wide): single-core spike, exception context only.
+static mut SYNC_HANDLED: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C)]
 struct Frame {
@@ -61,7 +64,9 @@ extern "C" fn sync_handler(_frame: *mut Frame) {
     if ec == EC_BRK {
         // BRK is 4 bytes wide on AArch64: resume right past it.
         write_elr_el1(read_elr_el1() + 4);
-        SYNC_HANDLED.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: static mut, single-core spike, exception context only.
+        // Raw-pointer access avoids the shared-ref-to-mutable-static lint.
+        unsafe { (*core::ptr::addr_of_mut!(SYNC_HANDLED)).fetch_add(1, Ordering::Relaxed) };
         console::log("[int] breakpoint (BRK) handled, ELR advanced\n");
     } else {
         console::log("[fatal] unhandled sync exception: EC=");
@@ -121,14 +126,16 @@ fn halt() -> ! {
 }
 
 core::arch::global_asm!(
-    // 16 vectors × 128 bytes; the kernel runs at EL1 with SP_EL1, so the
-    // live entries are offsets 0x200 (sync) and 0x280 (IRQ).
+    // 16 vectors ? 128 bytes; the kernel runs at EL1 with SP_EL1, so the
+    // live entries are offsets 0x200 (sync) and 0x280 (IRQ). Stubs switch to
+    // the static exception stack (SP_EL1's bank is unreliable pre-paging) and
+    // only clobber x16/x17 (IP0/IP1, safe to corrupt anywhere).
     ".section .text.exceptions, \"ax\"",
     ".balign 2048",
     ".global exception_vectors",
     "exception_vectors:",
-    ".balign 128; b unhandled_stub", // 0x000 cur EL SP0 sync
-    ".balign 128; b unhandled_stub", // 0x080 cur EL SP0 irq
+    ".balign 128; b sync_stub",      // 0x000 cur EL SP0 sync (SPSel=0!)
+    ".balign 128; b irq_stub",       // 0x080 cur EL SP0 irq (SPSel=0!)
     ".balign 128; b unhandled_stub", // 0x100 cur EL SP0 fiq
     ".balign 128; b unhandled_stub", // 0x180 cur EL SP0 serr
     ".balign 128; b sync_stub",      // 0x200 cur EL SPx sync
@@ -143,10 +150,12 @@ core::arch::global_asm!(
     ".balign 128; b unhandled_stub", // 0x680 lower EL A32 irq
     ".balign 128; b unhandled_stub", // 0x700 lower EL A32 fiq
     ".balign 128; b unhandled_stub", // 0x780 lower EL A32 serr
-    "/* --- stubs --- */",
-    // Sync stub: save x0-x30, call the Rust handler, restore, eret.
     "sync_stub:",
-    "sub sp, sp, #256",
+    "adrp x16, {exc_stack}",
+    "add x16, x16, :lo12:{exc_stack}",
+    "add x16, x16, #4080",          // top of the 4 KiB exception stack
+    "mov x17, sp",                  // interrupted sp (IP1 scratch)
+    "mov sp, x16",                  // switch to the exception stack
     "stp x0, x1, [sp, #0]",
     "stp x2, x3, [sp, #16]",
     "stp x4, x5, [sp, #32]",
@@ -163,8 +172,10 @@ core::arch::global_asm!(
     "stp x26, x27, [sp, #208]",
     "stp x28, x29, [sp, #224]",
     "str x30, [sp, #240]",
+    "str x17, [sp, #248]",          // interrupted sp, for evidence
     "mov x0, sp",
     "bl sync_handler",
+    "ldr x17, [sp, #248]",
     "ldp x0, x1, [sp, #0]",
     "ldp x2, x3, [sp, #16]",
     "ldp x4, x5, [sp, #32]",
@@ -181,11 +192,14 @@ core::arch::global_asm!(
     "ldp x26, x27, [sp, #208]",
     "ldp x28, x29, [sp, #224]",
     "ldr x30, [sp, #240]",
-    "add sp, sp, #256",
+    "mov sp, x17",                  // restore the interrupted sp
     "eret",
-    // IRQ stub: same save/restore shape.
     "irq_stub:",
-    "sub sp, sp, #256",
+    "adrp x16, {exc_stack}",
+    "add x16, x16, :lo12:{exc_stack}",
+    "add x16, x16, #4080",          // top of the 4 KiB exception stack
+    "mov x17, sp",                  // interrupted sp (IP1 scratch)
+    "mov sp, x16",                  // switch to the exception stack
     "stp x0, x1, [sp, #0]",
     "stp x2, x3, [sp, #16]",
     "stp x4, x5, [sp, #32]",
@@ -202,8 +216,10 @@ core::arch::global_asm!(
     "stp x26, x27, [sp, #208]",
     "stp x28, x29, [sp, #224]",
     "str x30, [sp, #240]",
+    "str x17, [sp, #248]",          // interrupted sp, for evidence
     "mov x0, sp",
     "bl irq_handler",
+    "ldr x17, [sp, #248]",
     "ldp x0, x1, [sp, #0]",
     "ldp x2, x3, [sp, #16]",
     "ldp x4, x5, [sp, #32]",
@@ -220,14 +236,25 @@ core::arch::global_asm!(
     "ldp x26, x27, [sp, #208]",
     "ldp x28, x29, [sp, #224]",
     "ldr x30, [sp, #240]",
-    "add sp, sp, #256",
+    "mov sp, x17",                  // restore the interrupted sp
     "eret",
-    // Unhandled stub: frame pointer only (we never resume).
     "unhandled_stub:",
+    "adrp x16, {exc_stack}",
+    "add x16, x16, :lo12:{exc_stack}",
+    "add x16, x16, #4080",
+    "mov sp, x16",
     "mov x0, sp",
     "bl unhandled_vector",
-    "b ."
+    "b .",
+    exc_stack = sym EXCEPTION_STACK,
 );
+
+/// Exception stack for the stubs: SP_EL1's bank is unreliable here (QEMU
+/// rejects `msr sp_el1` with EC=0 and the Limine-provided value is a tiny
+/// region), so the stubs switch to this static stack in .bss instead.
+/// `static mut` is deliberate: non-mut zeroed statics land in .rodata.
+#[used]
+pub static mut EXCEPTION_STACK: [u64; 512] = [0; 512]; // 4 KiB
 
 /// Loads the vector table into VBAR_EL1. Call once during arch init.
 pub fn init() {
@@ -271,5 +298,6 @@ pub fn trigger_breakpoint() {
 
 /// How many BRK exceptions have been handled (smoke evidence).
 pub fn sync_handled() -> u64 {
-    SYNC_HANDLED.load(Ordering::Relaxed)
+    // SAFETY: static mut, single-core spike.
+    unsafe { (*core::ptr::addr_of_mut!(SYNC_HANDLED)).load(Ordering::Relaxed) }
 }
