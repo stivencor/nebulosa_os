@@ -330,6 +330,22 @@ fn kernel_main<W: Write>(port: &mut W) {
             let _ = writeln!(port, "[paging] FAIL: {e:?}");
         }
     }
+    // ---- [vaspace] NBL-27 smoke (aarch64): two TTBR0 user address spaces
+    // map the SAME low VA with different values; direct switches must show
+    // only each space's own value (isolation). Alternation is direct — aarch64
+    // has no preemption timer yet, so no scheduler hook exists here.
+    #[cfg(target_arch = "aarch64")]
+    match nebulosa_aarch64::paging::vaspace_smoke(hhdm_offset, &mut frames) {
+        Ok(()) => {
+            let _ = writeln!(
+                port,
+                "[vaspace] aarch64 isolation smoke passed: TTBR0 switches kept both user spaces isolated"
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(port, "[vaspace] FAIL: {e:?}");
+        }
+    }
     #[cfg(target_arch = "aarch64")]
     let _ = (&hhdm_offset, &mut frames);
 
