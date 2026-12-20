@@ -43,8 +43,119 @@ fn read_ttbr1() -> u64 {
     v & 0x0000_FFFF_FFFF_F000
 }
 
+/// A user address space (NBL-27 hito 2): its own TTBR0_EL1 root table. The
+/// kernel lives in the high half (TTBR1, shared by hardware), so switching
+/// TTBR0 never touches kernel mappings and no tables need cloning. Low-half
+/// user mappings build L1→L2→L3 under this root on demand.
+#[derive(Clone, Copy)]
+pub struct AddressSpace {
+    root_phys: u64,
+}
+
+/// Reads the live TTBR0 root (BADDR bits [47:1]).
+fn read_ttbr0() -> u64 {
+    let v: u64;
+    // SAFETY: system register read, no side effects.
+    unsafe { asm!("mrs {}, ttbr0_el1", out(reg) v, options(nostack)) };
+    v & 0x0000_FFFF_FFFF_F000
+}
+
+impl AddressSpace {
+    /// Captures the currently loaded TTBR0 address space.
+    pub fn current() -> Self {
+        Self {
+            root_phys: read_ttbr0(),
+        }
+    }
+
+    /// Creates an empty user address space: one zeroed L0 root frame.
+    pub fn new(hhdm: u64, alloc: &mut dyn PhysicalFrameAllocator) -> Result<Self, PagingError> {
+        let frame = alloc.alloc_frame().ok_or(PagingError::FrameExhausted)?;
+        // SAFETY: hhdm covers the freshly allocated frame (RAM only).
+        unsafe {
+            let root = (hhdm + frame.0) as *mut u64;
+            for i in 0..512 {
+                root.add(i).write_volatile(0);
+            }
+        }
+        Ok(Self { root_phys: frame.0 })
+    }
+
+    /// Maps one 4 KiB low-half page at `va` holding `value` (W^X for EL1;
+    /// EL0 access flags land with NBL-23). Builds the L1→L2→L3 chain on
+    /// demand; the value is seeded through the HHDM.
+    pub fn map_user_page(
+        &self,
+        hhdm: u64,
+        va: u64,
+        value: u64,
+        alloc: &mut dyn PhysicalFrameAllocator,
+    ) -> Result<(), PagingError> {
+        let i0 = ((va >> 39) & 0x1FF) as usize;
+        let i1 = ((va >> 30) & 0x1FF) as usize;
+        let i2 = ((va >> 21) & 0x1FF) as usize;
+        let i3 = ((va >> 12) & 0x1FF) as usize;
+        // SAFETY: root and chained tables are frames we own, reached via the
+        // HHDM (RAM only); descriptors are written exactly once per slot.
+        unsafe {
+            let mut table = (hhdm + self.root_phys) as *mut u64;
+            for &idx in &[i0, i1, i2] {
+                let desc = table.add(idx).read_volatile();
+                let next = if desc & DESC_VALID != 0 {
+                    (hhdm + (desc & 0x0000_FFFF_FFFF_F000)) as *mut u64
+                } else {
+                    let t = alloc.alloc_frame().ok_or(PagingError::FrameExhausted)?;
+                    let t_va = (hhdm + t.0) as *mut u64;
+                    for i in 0..512u64 {
+                        t_va.add(i as usize).write_volatile(0);
+                    }
+                    // Table descriptor: addr | valid | table.
+                    table.add(idx).write_volatile(t.0 | 0b11);
+                    t_va
+                };
+                table = next;
+            }
+            let page = alloc.alloc_frame().ok_or(PagingError::FrameExhausted)?;
+            // Seed the value through the direct map: reachable regardless of
+            // which address space is currently loaded.
+            ((hhdm + page.0) as *mut u64).write_volatile(value);
+            // L3 leaves carry bit1=1, matching the boot firmware's live
+            // kernel descriptors; bit1=0 faults with a level-3 translation
+            // fault in this walker (verified empirically, NBL-27).
+            let attrs = DESC_VALID | DESC_AF | DESC_SH_INNER | DESC_PXN | 0b10;
+            table.add(i3).write_volatile(page.0 | attrs);
+        }
+        barrier_after_table_write();
+        Ok(())
+    }
+
+    /// Loads this address space (TTBR0_EL1 write + full EL1 TLB flush).
+    ///
+    /// # Safety
+    /// Code across the switch must only touch kernel-half (TTBR1) mappings
+    /// or mappings valid in the new space.
+    pub unsafe fn switch_to(&self) {
+        // SAFETY: the root frame is exclusively owned; vmalle1is flushes the
+        // stale translations of the previous space.
+        // volatile: the MSR write has system side effects — without it the
+        // optimizer may drop the asm (no outputs to observe it).
+        unsafe {
+            asm!(
+                "msr ttbr0_el1, {root}",
+                "dsb ish",
+                "tlbi vmalle1is",
+                "dsb ish",
+                "isb",
+                root = in(reg) self.root_phys,
+                options(nostack)
+            );
+        }
+    }
+}
+
 fn barrier_after_table_write() {
     // SAFETY: memory barriers for page-table visibility, no memory access.
+    // volatile: barriers have side effects the compiler must never drop.
     unsafe {
         asm!(
             "dsb ish",
@@ -162,6 +273,61 @@ fn fmt_hex(mut v: u64, buf: &mut [u8]) -> &str {
     buf[i] = b'0';
     buf[i + 1] = b'x';
     core::str::from_utf8(&buf[i..]).unwrap_or("?")
+}
+
+/// NBL-27 smoke (aarch64): two TTBR0 user address spaces map the SAME low
+/// VA to different values; real TTBR0 switches must isolate them, and a
+/// space's mapping must persist across round-trips. Restores the boot TTBR0
+/// at the end — the kernel itself runs via TTBR1 (hardware-shared) and is
+/// never disturbed.
+pub fn vaspace_smoke(hhdm: u64, alloc: &mut dyn PhysicalFrameAllocator) -> Result<(), PagingError> {
+    const USER_VA: u64 = 0x0000_0000_1000_0000; // 256 MiB, L0 entry 0.
+    const VAL_A: u64 = 0xAAAA_0001;
+    const VAL_B: u64 = 0xBBBB_0002;
+
+    let saved = AddressSpace::current();
+    let a = AddressSpace::new(hhdm, alloc)?;
+    let b = AddressSpace::new(hhdm, alloc)?;
+    a.map_user_page(hhdm, USER_VA, VAL_A, alloc)?;
+    b.map_user_page(hhdm, USER_VA, VAL_B, alloc)?;
+
+    // Switch to A: must read A's value only.
+    // SAFETY: USER_VA is mapped in the active space after each switch.
+    unsafe { a.switch_to() };
+    // SAFETY: same mapping.
+    let ra = unsafe { (USER_VA as *const u64).read_volatile() };
+    if ra != VAL_A {
+        return Err(PagingError::PatternMismatch {
+            wrote: VAL_A,
+            read: ra,
+        });
+    }
+    // Switch to B: A's value must NOT leak through.
+    // SAFETY: as above, after the switch.
+    unsafe { b.switch_to() };
+    // SAFETY: same mapping.
+    let rb = unsafe { (USER_VA as *const u64).read_volatile() };
+    if rb != VAL_B {
+        return Err(PagingError::PatternMismatch {
+            wrote: VAL_B,
+            read: rb,
+        });
+    }
+    // Back to A: its mapping persisted across the round-trip.
+    // SAFETY: as above, after the switch.
+    unsafe { a.switch_to() };
+    // SAFETY: same mapping.
+    let ra2 = unsafe { (USER_VA as *const u64).read_volatile() };
+    if ra2 != VAL_A {
+        return Err(PagingError::PatternMismatch {
+            wrote: VAL_A,
+            read: ra2,
+        });
+    }
+    // Restore the boot TTBR0 (the kernel keeps running via TTBR1 anyway).
+    // SAFETY: restoring the captured boot root.
+    unsafe { saved.switch_to() };
+    Ok(())
 }
 
 /// Kept for parity with the hal trait's error type in future callers.
