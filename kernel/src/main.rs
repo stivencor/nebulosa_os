@@ -370,13 +370,24 @@ mod arch {
             static mut SCHED_CURRENT: usize = 0;
             static mut SCHED_PREEMPTS: u64 = 0;
             static mut SCHED_PREEMPTED: [u64; 2] = [0, 0];
+            static mut SCHED_WAKEUPS: [u64; 2] = [0, 0];
 
             extern "C" fn sched_thread() {
                 // Fresh stacks resume from inside the IRQ hook with IRQs
                 // masked: unmask so the preemption cycle can proceed.
                 nebulosa_x86_64::enable();
+                // Hammer the tick counter while IRQ0 evicts this thread:
+                // wait_ticks reads the counter constantly. With a locking
+                // counter this is where an IRQ landing inside the critical
+                // section would deadlock the handler; the atomic counter
+                // makes that structurally impossible.
                 loop {
-                    core::hint::spin_loop();
+                    nebulosa_x86_64::timer::wait_ticks(1);
+                    // SAFETY: static mut, single-core spike.
+                    unsafe {
+                        let cur = *core::ptr::addr_of_mut!(SCHED_CURRENT);
+                        (*core::ptr::addr_of_mut!(SCHED_WAKEUPS))[cur] += 1;
+                    }
                 }
             }
 
@@ -428,13 +439,17 @@ mod arch {
                 // Resumed from the hook once the budget was spent.
                 nebulosa_x86_64::enable();
                 let [a, b] = *core::ptr::addr_of_mut!(SCHED_PREEMPTED);
-                if a == 0 || b == 0 {
-                    let _ = writeln!(port, "[sched] FAIL: no round-robin (a={a} b={b})");
+                let [wa, wb] = *core::ptr::addr_of_mut!(SCHED_WAKEUPS);
+                if a == 0 || b == 0 || wa == 0 || wb == 0 {
+                    let _ = writeln!(
+                        port,
+                        "[sched] FAIL: no round-robin (preempted a={a} b={b}, wakeups {wa}/{wb})"
+                    );
                     exit_qemu(QemuExitCode::Failed);
                 }
                 let _ = writeln!(
                     port,
-                    "[sched] preemption smoke passed: preempted a={a} b={b} (budget {PREEMPT_BUDGET})"
+                    "[sched] preemption smoke passed: preempted a={a} b={b} (budget {PREEMPT_BUDGET}), wait_ticks wakeups a={wa} b={wb}"
                 );
             }
         }

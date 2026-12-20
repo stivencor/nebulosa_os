@@ -3,7 +3,7 @@
 //! `wait_ticks` busy-waits with the vCPU yielding — no sleeps in tests.
 
 use crate::serial;
-use spin::Mutex;
+use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::instructions::port::Port;
 
 const PIC1_CMD: u16 = 0x20;
@@ -19,7 +19,11 @@ const PIT_DIVISOR: u16 = 11932;
 /// Vector for IRQ0 after remapping (0x20 + 0).
 pub const TIMER_VECTOR: usize = 32;
 
-static TICKS: Mutex<u64> = Mutex::new(0);
+/// Tick counter. Atomic, NOT a spinlock Mutex: the IRQ0 handler increments
+/// it, and a handler spinning on a lock retained by the interrupted thread
+/// (e.g. a thread inside `ticks()`) would deadlock the kernel — atomics
+/// cannot be held, so the handler can never block on it.
+static TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// Preemption hook: called from the timer handler after the EOI. The kernel
 /// registers its scheduler here (NBL-25). The hook may perform a context
@@ -44,7 +48,7 @@ pub(super) fn timer_handler() {
     unsafe {
         let mut eoi = Port::new(PIC1_CMD);
         eoi.write(PIC_EOI);
-        *TICKS.lock() += 1;
+        TICKS.fetch_add(1, Ordering::Relaxed);
         let hook = core::ptr::addr_of!(TIMER_HOOK).read_volatile();
         if let Some(h) = hook {
             h();
@@ -127,7 +131,7 @@ pub fn init() {
 
 /// Current tick count.
 pub fn ticks() -> u64 {
-    *TICKS.lock()
+    TICKS.load(Ordering::Relaxed)
 }
 
 /// Busy-waits until at least `n` ticks have elapsed since now.
