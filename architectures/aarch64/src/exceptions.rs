@@ -1,7 +1,7 @@
-//! EL1 vector table (VBAR_EL1) with basic sync/IRQ handling (NBL-17).
+﻿//! EL1 vector table (VBAR_EL1) with basic sync/IRQ handling (NBL-17).
 //!
 //! Hand-rolled on purpose (decision documented in DEPENDENCIES.md): the
-//! spike needs 16 branch stubs + ESR decode — ~100 lines, no crate.
+//! spike needs 16 branch stubs + ESR decode â€” ~100 lines, no crate.
 //!
 //! The stubs save x0-x30 (exceptions preserve nothing), call a Rust handler
 //! with the frame pointer, restore and `eret`. The sync handler decodes
@@ -56,7 +56,7 @@ fn write_elr_el1(v: u64) {
     unsafe { asm!("msr elr_el1, {}", in(reg) v, options(nostack)) }
 }
 
-/// Sync exception (current EL, SP_EL1 — vector offset 0x200).
+/// Sync exception (current EL, SP_EL1 â€” vector offset 0x200).
 #[no_mangle]
 extern "C" fn sync_handler(_frame: *mut Frame) {
     let esr = read_esr_el1();
@@ -81,16 +81,17 @@ extern "C" fn sync_handler(_frame: *mut Frame) {
         console::log(" frame=");
         console::log(fmt_hex(_frame as u64, &mut buf));
         console::log("\n");
-        halt();
+        // Deterministic exit instead of halt: the semihosting chardev only
+        // flushes on shutdown, so a halt would hide the diagnostics.
+        crate::exit(1);
     }
 }
 
-/// IRQ (current EL, SP_EL1 — vector offset 0x280). Not implemented yet
-/// (AArch64 timer lands with NBL-17 follow-up / GIC in Fase 9).
+/// IRQ (current EL, SP_EL1 â€” vector offset 0x280): dispatched to the
+/// generic timer / GIC driver (NBL-28).
 #[no_mangle]
 extern "C" fn irq_handler(_frame: *mut Frame) {
-    console::log("[fatal] unexpected IRQ, no GIC driver yet\n");
-    halt();
+    crate::timer::irq_dispatch();
 }
 
 /// FIQ + SError + lower-EL vectors all end here in the spike.
@@ -128,8 +129,9 @@ fn halt() -> ! {
 core::arch::global_asm!(
     // 16 vectors ? 128 bytes; the kernel runs at EL1 with SP_EL1, so the
     // live entries are offsets 0x200 (sync) and 0x280 (IRQ). Stubs switch to
-    // the static exception stack (SP_EL1's bank is unreliable pre-paging) and
-    // only clobber x16/x17 (IP0/IP1, safe to corrupt anywhere).
+    // the CURRENT THREAD's exception stack (top held in TPIDR_EL1 â€” with
+    // preemption, a frozen handler frame must live on the interrupted
+    // thread's own stack) and only clobber x16/x17 (IP0/IP1).
     ".section .text.exceptions, \"ax\"",
     ".balign 2048",
     ".global exception_vectors",
@@ -140,7 +142,7 @@ core::arch::global_asm!(
     ".balign 128; b unhandled_stub", // 0x180 cur EL SP0 serr
     ".balign 128; b sync_stub",      // 0x200 cur EL SPx sync
     ".balign 128; b irq_stub",       // 0x280 cur EL SPx irq
-    ".balign 128; b unhandled_stub", // 0x300 cur EL SPx fiq
+    ".balign 128; b irq_stub", // 0x300 cur EL SPx fiq
     ".balign 128; b unhandled_stub", // 0x380 cur EL SPx serr
     ".balign 128; b unhandled_stub", // 0x400 lower EL A64 sync
     ".balign 128; b unhandled_stub", // 0x480 lower EL A64 irq
@@ -151,9 +153,7 @@ core::arch::global_asm!(
     ".balign 128; b unhandled_stub", // 0x700 lower EL A32 fiq
     ".balign 128; b unhandled_stub", // 0x780 lower EL A32 serr
     "sync_stub:",
-    "adrp x16, {exc_stack}",
-    "add x16, x16, :lo12:{exc_stack}",
-    "add x16, x16, #4080",          // top of the 4 KiB exception stack
+    "mrs x16, tpidr_el1",           // current thread's exception stack top
     "mov x17, sp",                  // interrupted sp (IP1 scratch)
     "mov sp, x16",                  // switch to the exception stack
     "stp x0, x1, [sp, #0]",
@@ -195,9 +195,7 @@ core::arch::global_asm!(
     "mov sp, x17",                  // restore the interrupted sp
     "eret",
     "irq_stub:",
-    "adrp x16, {exc_stack}",
-    "add x16, x16, :lo12:{exc_stack}",
-    "add x16, x16, #4080",          // top of the 4 KiB exception stack
+    "mrs x16, tpidr_el1",           // current thread's exception stack top
     "mov x17, sp",                  // interrupted sp (IP1 scratch)
     "mov sp, x16",                  // switch to the exception stack
     "stp x0, x1, [sp, #0]",
@@ -239,14 +237,11 @@ core::arch::global_asm!(
     "mov sp, x17",                  // restore the interrupted sp
     "eret",
     "unhandled_stub:",
-    "adrp x16, {exc_stack}",
-    "add x16, x16, :lo12:{exc_stack}",
-    "add x16, x16, #4080",
+    "mrs x16, tpidr_el1",
     "mov sp, x16",
     "mov x0, sp",
     "bl unhandled_vector",
     "b .",
-    exc_stack = sym EXCEPTION_STACK,
 );
 
 /// Exception stack for the stubs: SP_EL1's bank is unreliable here (QEMU
@@ -256,8 +251,23 @@ core::arch::global_asm!(
 #[used]
 pub static mut EXCEPTION_STACK: [u64; 512] = [0; 512]; // 4 KiB
 
-/// Loads the vector table into VBAR_EL1. Call once during arch init.
+/// Loads the vector table into VBAR_EL1 and installs the boot thread's
+/// exception stack in TPIDR_EL1. Call once during arch init.
 pub fn init() {
+    // The stubs read the exception stack top from TPIDR_EL1; the boot thread
+    // uses the static boot stack until the scheduler installs per-thread
+    // stacks (context switch loads each thread's own top).
+    // SAFETY: TPIDR_EL1 is EL1-only state; setting it is part of early init.
+    unsafe {
+        asm!(
+            "adrp x16, {exc_stack}",
+            "add x16, x16, :lo12:{exc_stack}",
+            "add x16, x16, #4080",
+            "msr tpidr_el1, x16",
+            exc_stack = sym EXCEPTION_STACK,
+            options(nostack)
+        );
+    }
     // Limine enters the kernel with CPACR_EL1.FPEN = 0: any FP/NEON
     // instruction (the compiler emits them for memcpy/copy_from_slice even
     // though we never use floats) traps with EC=7. Enable FP/SIMD for EL0

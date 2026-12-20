@@ -257,7 +257,43 @@ pub fn map_and_verify(
     }
 }
 
-fn fmt_hex(mut v: u64, buf: &mut [u8]) -> &str {
+/// Maps a 2 MiB block at `va` (in the kernel image's L1 slot, bits[38:30] =
+/// 510) over physical `phys` in the live TTBR1 tables. Used for device MMIO:
+/// the HHDM covers RAM only (NBL-17 lesson). QEMU TCG ignores cacheability
+/// attributes, so AttrIndx=0 (normal) is acceptable here; real hardware will
+/// need a Device MAIR index.
+pub fn map_kernel_block(hhdm: u64, va: u64, phys: u64) -> Result<(), PagingError> {
+    let i2 = ((va >> 21) & 0x1FF) as usize;
+    // SAFETY: reading/writing the live TTBR1 tables through the HHDM; the
+    // target L2 slot is checked empty first.
+    unsafe {
+        let l0 = (hhdm + read_ttbr1()) as *mut u64;
+        let d0 = l0.add(511).read_volatile();
+        if d0 & 1 == 0 {
+            return Err(PagingError::MapFailed);
+        }
+        let l1 = (hhdm + (d0 & 0x0000_FFFF_FFFF_F000)) as *mut u64;
+        let d1 = l1.add(510).read_volatile();
+        if d1 & 1 == 0 {
+            return Err(PagingError::MapFailed);
+        }
+        let l2 = (hhdm + (d1 & 0x0000_FFFF_FFFF_F000)) as *mut u64;
+        if l2.add(i2).read_volatile() & 1 != 0 {
+            return Err(PagingError::MapFailed);
+        }
+        let attrs = DESC_VALID | DESC_AF | DESC_SH_INNER | DESC_PXN;
+        l2.add(i2).write_volatile(phys | attrs);
+    }
+    barrier_after_table_write();
+    Ok(())
+}
+
+/// Hex formatting for console diagnostics (shared with other modules).
+pub fn fmt_hex(v: u64, buf: &mut [u8]) -> &str {
+    fmt_hex_priv(v, buf)
+}
+
+fn fmt_hex_priv(mut v: u64, buf: &mut [u8]) -> &str {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut i = buf.len();
     if v == 0 {

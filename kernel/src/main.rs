@@ -1,8 +1,8 @@
-//! Nebulosa OS kernel entry point.
+﻿//! Nebulosa OS kernel entry point.
 //!
 //! Boot path: Limine boot protocol (ADR-0002), shared across architectures.
 //! The glue translates Limine responses into `nebulosa_hal::boot::BootInfo`
-//! (NBL-4) — provider types never leave this file. Architecture-specific
+//! (NBL-4) â€” provider types never leave this file. Architecture-specific
 //! pieces (serial, QEMU exit) live in the per-arch modules below.
 
 #![no_std]
@@ -34,7 +34,7 @@ static MEMMAP_REQ: MemmapRequest = MemmapRequest::new();
 #[link_section = ".limine_requests"]
 static FB_REQ: FramebufferRequest = FramebufferRequest::new();
 // NBL-17: the default Limine stack is too small for kernel_main's ~6 KiB
-// regions buffer plus exception frames — the sync stub data-aborted one page
+// regions buffer plus exception frames â€” the sync stub data-aborted one page
 // past the mapped stack (FAR=0x80041000, ESR 0x96000047).
 #[used]
 #[link_section = ".limine_requests"]
@@ -61,7 +61,7 @@ fn map_region_type(t: u64) -> MemoryRegionType {
 }
 
 /// Shared boot glue: build the `hal::BootInfo`, then run the ordered init
-/// sequence (memory map → frame allocator → smoke) — NBL-12.
+/// sequence (memory map â†’ frame allocator â†’ smoke) â€” NBL-12.
 fn kernel_main<W: Write>(port: &mut W) {
     if !BASE_REVISION.is_supported() {
         let _ = writeln!(
@@ -196,10 +196,10 @@ fn kernel_main<W: Write>(port: &mut W) {
     // ---- [mem] smoke: allocator exercises on real boot memory.
     let a = frames.alloc();
     let b = frames.alloc_contiguous(2);
-    let _ = writeln!(port, "[mem] smoke: alloc → {:?}", a.map(|p| p.as_u64()));
+    let _ = writeln!(port, "[mem] smoke: alloc â†’ {:?}", a.map(|p| p.as_u64()));
     let _ = writeln!(
         port,
-        "[mem] smoke: alloc_contiguous(2) → {:?}",
+        "[mem] smoke: alloc_contiguous(2) â†’ {:?}",
         b.map(|p| p.as_u64())
     );
     if let Some(a) = a {
@@ -332,7 +332,7 @@ fn kernel_main<W: Write>(port: &mut W) {
     }
     // ---- [vaspace] NBL-27 smoke (aarch64): two TTBR0 user address spaces
     // map the SAME low VA with different values; direct switches must show
-    // only each space's own value (isolation). Alternation is direct — aarch64
+    // only each space's own value (isolation). Alternation is direct â€” aarch64
     // has no preemption timer yet, so no scheduler hook exists here.
     #[cfg(target_arch = "aarch64")]
     match nebulosa_aarch64::paging::vaspace_smoke(hhdm_offset, &mut frames) {
@@ -344,6 +344,148 @@ fn kernel_main<W: Write>(port: &mut W) {
         }
         Err(e) => {
             let _ = writeln!(port, "[vaspace] FAIL: {e:?}");
+        }
+    }
+    // ---- [sched] NBL-28 smoke (aarch64): preemption. Two threads, each
+    // with its own address space, are evicted by the timer IRQ via the
+    // scheduler hook and must alternate round-robin, each reading only its
+    // own value through the same user VA (isolation under preemption).
+    #[cfg(target_arch = "aarch64")]
+    {
+        const AS_BUDGET: u64 = 8;
+        const USER_VA: u64 = 0x0000_0000_1000_0000;
+        const AS_VALS: [u64; 2] = [0xAAAA_0001, 0xBBBB_0002];
+        static mut S_STACKS: [[u8; 16 * 1024]; 2] = [[0; 16 * 1024]; 2];
+        static mut S_EXC: [[u64; 512]; 2] = [[0; 512]; 2];
+        static mut S_CTX: [Option<nebulosa_aarch64::context::Context>; 2] = [None, None];
+        static mut S_CTX_BOOT: Option<nebulosa_aarch64::context::Context> = None;
+        static mut S_SPACES: [Option<nebulosa_aarch64::paging::AddressSpace>; 2] = [None, None];
+        static mut S_CURRENT: usize = 0;
+        static mut S_PREEMPTS: u64 = 0;
+        static mut S_PREEMPTED: [u64; 2] = [0, 0];
+        static mut S_READ_OK: [bool; 2] = [false, false];
+        static mut S_ISO_BROKEN: bool = false;
+
+        extern "C" fn sched_thread() {
+            // SAFETY: static mut, single-core spike.
+            unsafe {
+                let my = *core::ptr::addr_of_mut!(S_CURRENT);
+                let space = (*core::ptr::addr_of_mut!(S_SPACES))[my].unwrap();
+                // Fresh stacks may start with the boot TTBR0: load OUR space
+                // before touching the user VA.
+                space.switch_to();
+                // Fresh stacks may start with IRQs masked: unmask.
+                core::arch::asm!("msr daifclr, #6", options(nostack));
+                loop {
+                    // USER_VA is mapped in this thread's space.
+                    let v = (USER_VA as *const u64).read_volatile();
+                    if v == AS_VALS[my] {
+                        (*core::ptr::addr_of_mut!(S_READ_OK))[my] = true;
+                    } else {
+                        // Isolation broken: we read the other space's value.
+                        *core::ptr::addr_of_mut!(S_ISO_BROKEN) = true;
+                    }
+                }
+            }
+        }
+
+        // Preemption hook: swaps TTBR0 to the destination BEFORE the stack
+        // switch (invariant: the running thread's root is always loaded).
+        extern "C" fn sched_hook() {
+            // SAFETY: static mut, single-core spike; IRQs masked in handler.
+            unsafe {
+                let cur = *core::ptr::addr_of_mut!(S_CURRENT);
+                (*core::ptr::addr_of_mut!(S_PREEMPTED))[cur] += 1;
+                *core::ptr::addr_of_mut!(S_PREEMPTS) += 1;
+                let from = (*core::ptr::addr_of_mut!(S_CTX))[cur].as_mut().unwrap();
+                if *core::ptr::addr_of_mut!(S_PREEMPTS) >= AS_BUDGET {
+                    let boot = (*core::ptr::addr_of_mut!(S_CTX_BOOT)).as_mut().unwrap();
+                    nebulosa_aarch64::context::switch_to(from, boot);
+                    // Unreachable: the boot context never resumes these.
+                }
+                let next = 1 - cur;
+                *core::ptr::addr_of_mut!(S_CURRENT) = next;
+                let space = (*core::ptr::addr_of_mut!(S_SPACES))[next].unwrap();
+                // SAFETY: hook contract â€” only kernel-half (TTBR1) mappings
+                // are touched across the switch.
+                space.switch_to();
+                let to = (*core::ptr::addr_of_mut!(S_CTX))[next].as_mut().unwrap();
+                nebulosa_aarch64::context::switch_to(from, to);
+            }
+        }
+
+        // Build the spaces, then the timer (maps the GIC, unmasks IRQs â€”
+        // early ticks count harmlessly), then the IRQ-masked bootstrap.
+        let boot_as = nebulosa_aarch64::paging::AddressSpace::current();
+        let as_a = match nebulosa_aarch64::paging::AddressSpace::new(hhdm_offset, &mut frames) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = writeln!(port, "[sched] aarch64 FAIL: space A: {e:?}");
+                nebulosa_aarch64::exit(1);
+            }
+        };
+        let as_b = match nebulosa_aarch64::paging::AddressSpace::new(hhdm_offset, &mut frames) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = writeln!(port, "[sched] aarch64 FAIL: space B: {e:?}");
+                nebulosa_aarch64::exit(1);
+            }
+        };
+        for (i, space) in [&as_a, &as_b].into_iter().enumerate() {
+            if let Err(e) = space.map_user_page(hhdm_offset, USER_VA, AS_VALS[i], &mut frames) {
+                let _ = writeln!(port, "[sched] aarch64 FAIL: map_user_page[{i}]: {e:?}");
+                nebulosa_aarch64::exit(1);
+            }
+        }
+        nebulosa_aarch64::timer::init(hhdm_offset);
+
+        // SAFETY: static stacks in .bss, kernel-lifetime; entries valid.
+        unsafe {
+            *core::ptr::addr_of_mut!(S_SPACES) = [Some(as_a), Some(as_b)];
+            *core::ptr::addr_of_mut!(S_CTX_BOOT) =
+                Some(nebulosa_aarch64::context::Context {
+                    saved_sp: 0,
+                    exc_stack_top: 0,
+                });
+            let ta = nebulosa_aarch64::context::Thread::spawn(
+                &mut *core::ptr::addr_of_mut!(S_STACKS[0]),
+                &mut *core::ptr::addr_of_mut!(S_EXC[0]),
+                sched_thread,
+            );
+            let tb = nebulosa_aarch64::context::Thread::spawn(
+                &mut *core::ptr::addr_of_mut!(S_STACKS[1]),
+                &mut *core::ptr::addr_of_mut!(S_EXC[1]),
+                sched_thread,
+            );
+            (*core::ptr::addr_of_mut!(S_CTX))[0] = Some(ta.context);
+            (*core::ptr::addr_of_mut!(S_CTX))[1] = Some(tb.context);
+
+            // Mask IRQs across hook registration + bootstrap (same contract
+            // as the x86_64 smokes); the thread entry unmasks them.
+            core::arch::asm!("msr daifset, #2", options(nostack));
+            nebulosa_aarch64::timer::set_hook(sched_hook);
+            nebulosa_aarch64::context::switch_to(
+                (*core::ptr::addr_of_mut!(S_CTX_BOOT)).as_mut().unwrap(),
+                (*core::ptr::addr_of_mut!(S_CTX))[0].as_mut().unwrap(),
+            );
+            // Resumed from the hook: restore the boot TTBR0, unmask, clean.
+            boot_as.switch_to();
+            core::arch::asm!("msr daifclr, #6", options(nostack));
+            nebulosa_aarch64::timer::clear_hook();
+            let [ra, rb] = *core::ptr::addr_of_mut!(S_READ_OK);
+            let broken = *core::ptr::addr_of_mut!(S_ISO_BROKEN);
+            let [pa, pb] = *core::ptr::addr_of_mut!(S_PREEMPTED);
+            if broken || !ra || !rb || pa == 0 || pb == 0 {
+                let _ = writeln!(
+                    port,
+                    "[sched] aarch64 FAIL: broken={broken} reads ok a={ra} b={rb}, preempted a={pa} b={pb}"
+                );
+                nebulosa_aarch64::exit(1);
+            }
+            let _ = writeln!(
+                port,
+                "[sched] aarch64 preemption smoke passed: preempted a={pa} b={pb}, isolated reads ok"
+            );
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -571,7 +713,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                     (*core::ptr::addr_of_mut!(AS_CTX_BOOT)).as_mut().unwrap(),
                     (*core::ptr::addr_of_mut!(AS_CTX))[0].as_mut().unwrap(),
                 );
-                // Resumed from the hook; CR3 is the last running thread's —
+                // Resumed from the hook; CR3 is the last running thread's â€”
                 // restore the boot address space before anything else.
                 let boot = (*core::ptr::addr_of_mut!(AS_BOOT_SPACE)).as_ref().unwrap();
                 // The boot tables were active at kernel entry.
