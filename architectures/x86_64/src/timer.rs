@@ -40,6 +40,14 @@ pub unsafe fn set_hook(hook: extern "C" fn()) {
     core::ptr::addr_of_mut!(TIMER_HOOK).write_volatile(Some(hook));
 }
 
+/// Removes the preemption hook (back to tick-only mode).
+pub fn clear_hook() {
+    // SAFETY: unregistering only clears the slot; no preconditions.
+    unsafe {
+        core::ptr::addr_of_mut!(TIMER_HOOK).write_volatile(None);
+    }
+}
+
 /// Extern "x86-interrupt" handler registered by `interrupts::init` —
 /// not public; the IDT wiring lives beside the IDT.
 pub(super) fn timer_handler() {

@@ -4,7 +4,7 @@
 
 use core::fmt::Write;
 use hal::frame::{FrameAllocError, PhysicalFrameAllocator};
-use x86_64::registers::control::Cr3;
+use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::structures::paging::{
     FrameAllocator, FrameDeallocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags,
     PhysFrame, Size4KiB,
@@ -140,4 +140,95 @@ pub fn map_and_verify(
 /// Logs a paging error through the serial console (smoke diagnostics).
 pub fn log_error<W: Write>(port: &mut W, e: &PagingError) {
     let _ = writeln!(port, "[paging] FAIL: {e:?}");
+}
+
+/// A user address space (NBL-27): its own L4 table cloned from the active
+/// one, so the kernel's upper-half entries (kernel image, HHDM direct map)
+/// are inherited verbatim and stay valid after a CR3 switch. User mappings
+/// live in the low half (L4 entries 0..256, empty at creation).
+#[derive(Clone, Copy)]
+pub struct AddressSpace {
+    l4_frame: PhysFrame<Size4KiB>,
+}
+
+impl AddressSpace {
+    /// Captures the currently loaded address space.
+    pub fn current() -> Self {
+        Self {
+            l4_frame: Cr3::read().0,
+        }
+    }
+
+    /// Creates a fresh address space by cloning the active L4 (kernel half
+    /// inherited, user half empty). Does NOT switch to it.
+    pub fn from_active(
+        hhdm: u64,
+        alloc: &mut dyn PhysicalFrameAllocator,
+    ) -> Result<Self, PagingError> {
+        let mut src = FrameSource(alloc);
+        let frame = src.allocate_frame().ok_or(PagingError::FrameExhausted)?;
+        // SAFETY: hhdm covers all physical RAM; both L4s are 4 KiB frames.
+        unsafe {
+            let (cur, _) = Cr3::read();
+            let from = (hhdm + cur.start_address().as_u64()) as *const PageTable;
+            let to = (hhdm + frame.start_address().as_u64()) as *mut PageTable;
+            core::ptr::copy_nonoverlapping(from, to, 1);
+        }
+        Ok(Self { l4_frame: frame })
+    }
+
+    /// Mapper over this address space's L4 — valid regardless of which CR3 is
+    /// currently loaded, because tables are reached through the HHDM.
+    fn mapper(&self, hhdm: u64) -> OffsetPageTable<'static> {
+        // SAFETY: hhdm covers the frame; this L4 is exclusively owned.
+        unsafe {
+            let p = (hhdm + self.l4_frame.start_address().as_u64()) as *mut PageTable;
+            OffsetPageTable::new(&mut *p, VirtAddr::new(hhdm))
+        }
+    }
+
+    /// Maps one 4 KiB user page (W^X, user-accessible) holding `value` at
+    /// `va`. Intermediate tables and the data frame come from `alloc`; the
+    /// value is seeded through the HHDM so no CR3 switch is required.
+    pub fn map_user_page(
+        &self,
+        hhdm: u64,
+        va: u64,
+        value: u64,
+        alloc: &mut dyn PhysicalFrameAllocator,
+    ) -> Result<(), PagingError> {
+        let mut src = FrameSource(alloc);
+        let frame = src.allocate_frame().ok_or(PagingError::FrameExhausted)?;
+        // SAFETY: hhdm covers the freshly allocated frame.
+        unsafe {
+            ((hhdm + frame.start_address().as_u64()) as *mut u64).write_volatile(value);
+        }
+        // SAFETY: the frame is exclusively ours; the user VA has no prior
+        // mapping (the inherited kernel L4 has an empty user half).
+        unsafe {
+            let mut mapper = self.mapper(hhdm);
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+            let flags = PageTableFlags::PRESENT
+                | PageTableFlags::WRITABLE
+                | PageTableFlags::USER_ACCESSIBLE
+                | PageTableFlags::NO_EXECUTE;
+            mapper
+                .map_to(page, frame, flags, &mut src)
+                .map_err(|_| PagingError::MapFailed)?
+                .flush();
+        }
+        Ok(())
+    }
+
+    /// Loads this address space (CR3 write; non-global TLB entries flushed).
+    ///
+    /// # Safety
+    /// Code running across the switch must only touch kernel-half mappings
+    /// (shared by every space): the scheduler hook and thread entries satisfy
+    /// this — the boot CR3 is restored before touching anything else.
+    pub unsafe fn switch_to(&self) {
+        // SAFETY: the L4 frame is exclusively owned; the write flushes the
+        // non-global TLB as required by an address-space switch.
+        unsafe { Cr3::write(self.l4_frame, Cr3Flags::empty()) };
+    }
 }
