@@ -357,6 +357,87 @@ mod arch {
         nebulosa_x86_64::timer::init();
         let ticks = nebulosa_x86_64::timer::wait_ticks(5);
         let _ = writeln!(port, "[timer] {} ticks elapsed (~{} ms)", ticks, ticks * 10);
+
+        // NBL-25 smoke: preemption. Two spinning threads are evicted by IRQ0
+        // through the scheduler hook and must alternate round-robin; once the
+        // budget is spent, the hook hands control back to this stack.
+        {
+            const PREEMPT_BUDGET: u64 = 8;
+            static mut SCHED_STACK_A: [u8; 16 * 1024] = [0; 16 * 1024];
+            static mut SCHED_STACK_B: [u8; 16 * 1024] = [0; 16 * 1024];
+            static mut SCHED_CTX: [Option<nebulosa_x86_64::context::Context>; 2] = [None, None];
+            static mut SCHED_CTX_BOOT: Option<nebulosa_x86_64::context::Context> = None;
+            static mut SCHED_CURRENT: usize = 0;
+            static mut SCHED_PREEMPTS: u64 = 0;
+            static mut SCHED_PREEMPTED: [u64; 2] = [0, 0];
+
+            extern "C" fn sched_thread() {
+                // Fresh stacks resume from inside the IRQ hook with IRQs
+                // masked: unmask so the preemption cycle can proceed.
+                nebulosa_x86_64::enable();
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+
+            // Preemption hook: runs inside the IRQ0 handler. Switches away
+            // from the interrupted thread to the other one (the interrupted
+            // thread's handler frame stays frozen on its stack until it is
+            // resumed), and back to the boot stack once the budget is spent.
+            extern "C" fn sched_hook() {
+                // SAFETY: static mut contexts, single-core spike; IRQs are
+                // masked while the handler runs, so the hook cannot nest.
+                unsafe {
+                    let cur = *core::ptr::addr_of_mut!(SCHED_CURRENT);
+                    (*core::ptr::addr_of_mut!(SCHED_PREEMPTED))[cur] += 1;
+                    *core::ptr::addr_of_mut!(SCHED_PREEMPTS) += 1;
+                    let ctx = core::ptr::addr_of_mut!(SCHED_CTX);
+                    let from = (*ctx)[cur].as_mut().unwrap();
+                    if *core::ptr::addr_of_mut!(SCHED_PREEMPTS) >= PREEMPT_BUDGET {
+                        let boot = (*core::ptr::addr_of_mut!(SCHED_CTX_BOOT)).as_mut().unwrap();
+                        nebulosa_x86_64::context::switch_to(from, boot);
+                        // Unreachable: the boot context never resumes these.
+                    }
+                    let next = 1 - cur;
+                    *core::ptr::addr_of_mut!(SCHED_CURRENT) = next;
+                    let to = (*ctx)[next].as_mut().unwrap();
+                    nebulosa_x86_64::context::switch_to(from, to);
+                }
+            }
+
+            // SAFETY: static stacks in .bss, kernel-lifetime; entries valid.
+            unsafe {
+                let stack_a: &'static mut [u8] = &mut *core::ptr::addr_of_mut!(SCHED_STACK_A);
+                let stack_b: &'static mut [u8] = &mut *core::ptr::addr_of_mut!(SCHED_STACK_B);
+                let ta = nebulosa_x86_64::context::Thread::spawn(stack_a, sched_thread);
+                let tb = nebulosa_x86_64::context::Thread::spawn(stack_b, sched_thread);
+                (*core::ptr::addr_of_mut!(SCHED_CTX))[0] = Some(ta.context);
+                (*core::ptr::addr_of_mut!(SCHED_CTX))[1] = Some(tb.context);
+                *core::ptr::addr_of_mut!(SCHED_CTX_BOOT) =
+                    Some(nebulosa_x86_64::context::Context { saved_rsp: 0 });
+
+                // Mask IRQs across hook registration + bootstrap so the first
+                // tick cannot interrupt this stack mid-handoff; the thread
+                // entry unmasks them once the first thread is running.
+                nebulosa_x86_64::disable();
+                nebulosa_x86_64::timer::set_hook(sched_hook);
+                nebulosa_x86_64::context::switch_to(
+                    (*core::ptr::addr_of_mut!(SCHED_CTX_BOOT)).as_mut().unwrap(),
+                    (*core::ptr::addr_of_mut!(SCHED_CTX))[0].as_mut().unwrap(),
+                );
+                // Resumed from the hook once the budget was spent.
+                nebulosa_x86_64::enable();
+                let [a, b] = *core::ptr::addr_of_mut!(SCHED_PREEMPTED);
+                if a == 0 || b == 0 {
+                    let _ = writeln!(port, "[sched] FAIL: no round-robin (a={a} b={b})");
+                    exit_qemu(QemuExitCode::Failed);
+                }
+                let _ = writeln!(
+                    port,
+                    "[sched] preemption smoke passed: preempted a={a} b={b} (budget {PREEMPT_BUDGET})"
+                );
+            }
+        }
         // NBL-16 smoke: a deliberate int3 must be handled by the IDT and
         // execution continues right past it.
         nebulosa_x86_64::trigger_breakpoint();

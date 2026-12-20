@@ -18,6 +18,7 @@ pub mod timer;
 
 use core::fmt::Write;
 pub use serial::serial;
+pub use x86_64::instructions::interrupts::{disable, enable};
 
 /// Deterministic shutdown under QEMU's isa-debug-exit device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

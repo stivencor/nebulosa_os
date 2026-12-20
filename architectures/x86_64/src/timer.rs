@@ -21,15 +21,35 @@ pub const TIMER_VECTOR: usize = 32;
 
 static TICKS: Mutex<u64> = Mutex::new(0);
 
+/// Preemption hook: called from the timer handler after the EOI. The kernel
+/// registers its scheduler here (NBL-25). The hook may perform a context
+/// switch — the interrupted thread's handler frame stays on its stack and is
+/// restored when the scheduler returns to it.
+static mut TIMER_HOOK: Option<extern "C" fn()> = None;
+
+/// Registers the preemption hook. Call once during kernel init.
+///
+/// # Safety
+/// The hook runs in interrupt context with preemption logically disabled;
+/// it must not block.
+pub unsafe fn set_hook(hook: extern "C" fn()) {
+    core::ptr::addr_of_mut!(TIMER_HOOK).write_volatile(Some(hook));
+}
+
 /// Extern "x86-interrupt" handler registered by `interrupts::init` —
 /// not public; the IDT wiring lives beside the IDT.
 pub(super) fn timer_handler() {
-    // SAFETY: IRQ0 EOI goes to the master PIC command port.
+    // SAFETY: IRQ0 EOI to the master PIC command port; single-core hook read
+    // (registered once during init, runs with preemption disabled).
     unsafe {
         let mut eoi = Port::new(PIC1_CMD);
         eoi.write(PIC_EOI);
+        *TICKS.lock() += 1;
+        let hook = core::ptr::addr_of!(TIMER_HOOK).read_volatile();
+        if let Some(h) = hook {
+            h();
+        }
     }
-    *TICKS.lock() += 1;
 }
 
 /// Remaps the PIC to vectors 32-47 and masks everything except the cascade.
