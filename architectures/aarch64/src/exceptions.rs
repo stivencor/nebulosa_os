@@ -87,10 +87,25 @@ extern "C" fn sync_handler(_frame: *mut Frame) {
     }
 }
 
-/// IRQ (current EL, SP_EL1 â€” vector offset 0x280): dispatched to the
+/// IRQ (current EL, SP_EL1 — vector offset 0x280): dispatched to the
 /// generic timer / GIC driver (NBL-28).
 #[no_mangle]
-extern "C" fn irq_handler(_frame: *mut Frame) {
+extern "C" fn irq_handler(frame: *mut Frame) {
+    // DIAG: log the interrupted SP (frame+248) of the first few IRQs.
+    // SAFETY: static mut, exception context only.
+    unsafe {
+        static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n < 3 {
+            let sp_saved = *(frame.byte_add(248) as *const u64);
+            console::log("[int] irq sp_saved=");
+            let mut buf = [0u8; 32];
+            console::log(fmt_hex(sp_saved, &mut buf));
+            console::log(" elr=");
+            console::log(fmt_hex(read_elr_el1(), &mut buf));
+            console::log("\n");
+        }
+    }
     crate::timer::irq_dispatch();
 }
 

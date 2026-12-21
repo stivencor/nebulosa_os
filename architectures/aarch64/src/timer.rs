@@ -111,46 +111,35 @@ pub fn irq_dispatch() {
 /// Maps the GIC window, wakes the redistributor, wires the timer PPI and
 /// starts the timer at ~100 Hz.
 pub fn init(hhdm: u64) {
-    console::log("[timer] init: mapping GIC\n");
     if crate::paging::map_kernel_block(hhdm, GIC_VA, 0x0800_0000).is_err() {
         console::log("[timer] FAIL: GIC mapping (empty L2 slot expected)\n");
         return;
     }
-    console::log("[timer] init: GIC mapped, enabling\n");
     // Distributor: enable Group1 (bit1; bit0 RAZ/WI with DS=1).
     wr32(GICD_CTLR, 0x2);
-    console::log("[timer] init: dist enabled\n");
     // Redistributor: wake the CPU interface if it reports asleep. GICR_WAKER
     // bit1 = ProcessorSleep (RW), bit2 = ChildrenAsleep (RO); the UEFI leaves
     // ProcessorSleep=1, and the redistributor then hides its SGI frame.
     let waker = rd32(GICR_RD_WAKER);
-    console::log("[timer] init: waker read\n");
     if waker & 0x2 != 0 {
         wr32(GICR_RD_WAKER, waker & !0x2);
         while rd32(GICR_RD_WAKER) & 0x4 != 0 {
             core::hint::spin_loop();
         }
     }
-    console::log("[timer] init: rd awake\n");
     // SGI/PPI frame: INTID 27 in Group1, priority 0, enabled. IPRIORITYR is
     // byte-per-INTID, so the aligned word covers INTIDs 24..27.
     wr32(GICR_SGI_IGROUPR0, 1 << TIMER_INTID);
     wr32(GICR_SGI_IPRIORITYR + (TIMER_INTID / 4) as u64 * 4, 0x0000_0000);
     wr32(GICR_SGI_ISENABLER0, 1 << TIMER_INTID);
-    console::log("[timer] init: sgi frame wired\n");
     // CPU interface over system registers: SRE first, then priority mask
     // and Group1 enable.
     // SAFETY: ICC_* are EL1-accessible GICv3 system registers.
     unsafe {
         asm!("msr icc_sre_el1, {}", in(reg) 1u64, options(nostack));
-    }
-    console::log("[timer] init: sre written\n");
-    // SAFETY: ICC_* are EL1-accessible GICv3 system registers.
-    unsafe {
         asm!("msr icc_pmr_el1, {}", in(reg) 0xFFu64, options(nostack));
         asm!("msr icc_igrpen1_el1, {}", in(reg) 1u64, options(nostack));
     }
-    console::log("[timer] init: cpu iface enabled\n");
     // Virtual EL1 timer: ~100 Hz from the system counter frequency.
     let freq = read_cntfrq();
     let tval = freq / 100;
@@ -176,4 +165,16 @@ pub fn init(hhdm: u64) {
     let mut buf3 = [0u8; 32];
     console::log(crate::paging::fmt_hex(sre, &mut buf3));
     console::log("\n");
+    // DIAG: wait for the first tick (isolates timer/GICv3/dispatch from the
+    // scheduler).
+    let start = TICKS.load(Ordering::Relaxed);
+    let mut spin: u64 = 0;
+    while TICKS.load(Ordering::Relaxed) == start {
+        spin += 1;
+        if spin > 400_000_000 {
+            console::log("[timer] DIAG: first tick NEVER arrived\n");
+            return;
+        }
+    }
+    console::log("[timer] DIAG: first tick arrived\n");
 }
