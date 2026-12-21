@@ -41,3 +41,13 @@ Versionado: [SemVer](https://semver.org/lang/es/) — ver `project/RELEASE_POLIC
 - Fase 5 (NBL-21, en curso): paginación AArch64 en investigación — walk de
   tablas implementado, cadena persistente verificada, mapeo pendiente del
   decode exacto del esquema de traducción de Limine (T1SZ=17, documentado).
+- Fase 6 (NBL-22/25/27, en curso): context switch por pila en x86_64, scheduler
+  preemptivo round-robin (PIT + hook, contador de ticks atómico) y address
+  spaces por proceso en ambas arquitecturas (CR3 en x86_64, TTBR0 en aarch64).
+- Fase 6 (NBL-28, en revisión): preemption aarch64 verde — timer virtual EL1 +
+  GICv3 (ICC_* system registers), hook de preemption y switch de contexto con
+  TTBR0 por hilo. Descubrimientos de plataforma: QEMU TCG fuerza M=EL1h en la
+  entrada de excepciones a EL1 (los stubs corren con SPSel=1; el SP
+  interrumpido vive en SP_EL0) y el eret diferido exige salvar SPSR/ELR en el
+  frame de excepción por hilo (ADR-0009). Smoke: dos hilos alternan por IRQ
+  con aislamiento de address spaces mantenido (Boot en QEMU, no hardware).
