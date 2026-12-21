@@ -203,7 +203,7 @@ fn main() {
         let qemu = env::var("QEMU_AARCH64").unwrap_or_else(|_| default.into());
         let mut cmd = Command::new(&qemu);
         cmd.arg("-M")
-            .arg("virt")
+            .arg("virt,gic-version=3")
             .arg("-cpu")
             .arg("cortex-a57")
             .arg("-m")
