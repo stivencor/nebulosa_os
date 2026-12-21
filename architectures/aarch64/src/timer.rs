@@ -165,16 +165,4 @@ pub fn init(hhdm: u64) {
     let mut buf3 = [0u8; 32];
     console::log(crate::paging::fmt_hex(sre, &mut buf3));
     console::log("\n");
-    // DIAG: wait for the first tick (isolates timer/GICv3/dispatch from the
-    // scheduler).
-    let start = TICKS.load(Ordering::Relaxed);
-    let mut spin: u64 = 0;
-    while TICKS.load(Ordering::Relaxed) == start {
-        spin += 1;
-        if spin > 400_000_000 {
-            console::log("[timer] DIAG: first tick NEVER arrived\n");
-            return;
-        }
-    }
-    console::log("[timer] DIAG: first tick arrived\n");
 }

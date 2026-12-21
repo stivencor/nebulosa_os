@@ -351,6 +351,7 @@ fn kernel_main<W: Write>(port: &mut W) {
     // alternate round-robin. Address-space isolation is verified separately
     // (vaspace smoke); TTBR0-per-thread under preemption lands with NBL-23
     // (userspace), where EL0/EL1 exceptions handle the switch.
+    #[cfg(target_arch = "aarch64")]
     {
         const S_BUDGET: u64 = 8;
         static mut S_STACKS: [[u8; 16 * 1024]; 2] = [[0; 16 * 1024]; 2];
@@ -399,10 +400,16 @@ fn kernel_main<W: Write>(port: &mut W) {
 
         // SAFETY: static stacks in .bss, kernel-lifetime; entries valid.
         unsafe {
+            // The boot context must carry a real exception-stack top: when
+            // the hook resumes it, switch_to loads exc_stack_top into
+            // TPIDR_EL1; 0 here would make the next IRQ switch to SP=0.
+            let exc_boot = core::ptr::addr_of_mut!(
+                nebulosa_aarch64::exceptions::EXCEPTION_STACK) as u64
+                + 512 * 8 - 288;
             *core::ptr::addr_of_mut!(S_CTX_BOOT) =
                 Some(nebulosa_aarch64::context::Context {
                     saved_sp: 0,
-                    exc_stack_top: 0,
+                    exc_stack_top: exc_boot,
                 });
             let ta = nebulosa_aarch64::context::Thread::spawn(
                 &mut *core::ptr::addr_of_mut!(S_STACKS[0]),
@@ -429,10 +436,7 @@ fn kernel_main<W: Write>(port: &mut W) {
             core::arch::asm!("msr daifclr, #2", options(nostack));
             nebulosa_aarch64::timer::clear_hook();
             let [ca, cb] = *core::ptr::addr_of_mut!(S_COUNTED);
-            let [pa, pb] = {
-                let pre = *core::ptr::addr_of_mut!(S_PREEMPTS);
-                [pre, pre]
-            };
+            let pa = *core::ptr::addr_of_mut!(S_PREEMPTS);
             if ca == 0 || cb == 0 {
                 let _ = writeln!(port, "[sched] aarch64 FAIL: no round-robin (counted {ca}/{cb})");
                 nebulosa_aarch64::exit(1);

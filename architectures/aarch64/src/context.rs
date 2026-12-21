@@ -57,10 +57,11 @@ impl<'a> Thread<'a> {
             stack,
             context: Context {
                 saved_sp: top - 96,
-                // The stub writes [sp, #0..248] from this top: leave a full
-                // 256 bytes of headroom above the array so the whole frame
-                // stays inside it.
-                exc_stack_top: exc_base + exc_stack.len() as u64 - 256,
+                // The stub writes [sp, #0..264] from this top (256 bytes of
+                // saved regs + SPSR/ELR at #256/#264): leave a full 288 bytes
+                // of headroom inside the array. len() is ELEMENTS (u64); the
+                // top must be computed in bytes (len * 8).
+                exc_stack_top: exc_base + exc_stack.len() as u64 * 8 - 288,
             },
         }
     }

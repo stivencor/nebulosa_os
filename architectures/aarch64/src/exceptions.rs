@@ -1,7 +1,7 @@
-﻿//! EL1 vector table (VBAR_EL1) with basic sync/IRQ handling (NBL-17).
+//! EL1 vector table (VBAR_EL1) with basic sync/IRQ handling (NBL-17).
 //!
 //! Hand-rolled on purpose (decision documented in DEPENDENCIES.md): the
-//! spike needs 16 branch stubs + ESR decode â€” ~100 lines, no crate.
+//! spike needs 16 branch stubs + ESR decode - ~100 lines, no crate.
 //!
 //! The stubs save x0-x30 (exceptions preserve nothing), call a Rust handler
 //! with the frame pointer, restore and `eret`. The sync handler decodes
@@ -51,19 +51,21 @@ fn read_elr_el1() -> u64 {
     v
 }
 
-fn write_elr_el1(v: u64) {
-    // SAFETY: advancing ELR past a BRK is the documented way to resume.
-    unsafe { asm!("msr elr_el1, {}", in(reg) v, options(nostack)) }
-}
-
-/// Sync exception (current EL, SP_EL1 â€” vector offset 0x200).
+/// Sync exception (current EL, SP_EL1 - vector offset 0x200).
 #[no_mangle]
 extern "C" fn sync_handler(_frame: *mut Frame) {
     let esr = read_esr_el1();
     let ec = (esr >> 26) & 0x3F;
     if ec == EC_BRK {
-        // BRK is 4 bytes wide on AArch64: resume right past it.
-        write_elr_el1(read_elr_el1() + 4);
+        // BRK is 4 bytes wide on AArch64: resume right past it. The advance
+        // goes into the FRAME's ELR slot - the stub epilogue reloads
+        // SPSR/ELR from the frame (the banks may hold another thread's state
+        // by the time a frozen handler resumes), so a bank-only write here
+        // would be overwritten and re-execute the same BRK forever.
+        unsafe {
+            let elr = *(_frame.byte_add(264) as *mut u64);
+            *(_frame.byte_add(264) as *mut u64) = elr.wrapping_add(4);
+        }
         // SAFETY: static mut, single-core spike, exception context only.
         // Raw-pointer access avoids the shared-ref-to-mutable-static lint.
         unsafe { (*core::ptr::addr_of_mut!(SYNC_HANDLED)).fetch_add(1, Ordering::Relaxed) };
@@ -87,25 +89,10 @@ extern "C" fn sync_handler(_frame: *mut Frame) {
     }
 }
 
-/// IRQ (current EL, SP_EL1 — vector offset 0x280): dispatched to the
+/// IRQ (current EL - vector offsets 0x080/0x280): dispatched to the
 /// generic timer / GIC driver (NBL-28).
 #[no_mangle]
-extern "C" fn irq_handler(frame: *mut Frame) {
-    // DIAG: log the interrupted SP (frame+248) of the first few IRQs.
-    // SAFETY: static mut, exception context only.
-    unsafe {
-        static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        if n < 3 {
-            let sp_saved = *(frame.byte_add(248) as *const u64);
-            console::log("[int] irq sp_saved=");
-            let mut buf = [0u8; 32];
-            console::log(fmt_hex(sp_saved, &mut buf));
-            console::log(" elr=");
-            console::log(fmt_hex(read_elr_el1(), &mut buf));
-            console::log("\n");
-        }
-    }
+extern "C" fn irq_handler(_frame: *mut Frame) {
     crate::timer::irq_dispatch();
 }
 
@@ -142,9 +129,9 @@ fn halt() -> ! {
 }
 
 core::arch::global_asm!(
-    // 16 vectors ? 128 bytes; the kernel runs at EL1 with SP_EL1, so the
+    // 16 vectors * 128 bytes; the kernel runs at EL1 with SP_EL1, so the
     // live entries are offsets 0x200 (sync) and 0x280 (IRQ). Stubs switch to
-    // the CURRENT THREAD's exception stack (top held in TPIDR_EL1 â€” with
+    // the CURRENT THREAD's exception stack (top held in TPIDR_EL1 - with
     // preemption, a frozen handler frame must live on the interrupted
     // thread's own stack) and only clobber x16/x17 (IP0/IP1).
     ".section .text.exceptions, \"ax\"",
@@ -168,8 +155,14 @@ core::arch::global_asm!(
     ".balign 128; b unhandled_stub", // 0x700 lower EL A32 fiq
     ".balign 128; b unhandled_stub", // 0x780 lower EL A32 serr
     "sync_stub:",
+    // shortcut: the SP restore below is SP0-only (kernel runs EL1t; BRK only
+    // fires on the boot path). A guest sync from an EL1h thread would restore
+    // the wrong bank - but guest syncs from threads are fatal in this spike
+    // (BRK from EL1h would loop: upgrade when EL0/EL1 exceptions land, NBL-23).
     "mrs x16, tpidr_el1",           // current thread's exception stack top
-    "mov x17, sp",                  // interrupted sp (IP1 scratch)
+    "mrs x17, sp_el0",              // interrupted sp: kernel runs EL1t, so the
+                                    // live sp is SP_EL0 (QEMU forces M=EL1h on
+                                    // entry, so `mov sp` here is SP_EL1 junk)
     "mov sp, x16",                  // switch to the exception stack
     "stp x0, x1, [sp, #0]",
     "stp x2, x3, [sp, #16]",
@@ -188,8 +181,19 @@ core::arch::global_asm!(
     "stp x28, x29, [sp, #224]",
     "str x30, [sp, #240]",
     "str x17, [sp, #248]",          // interrupted sp, for evidence
+    // ERET state goes in the frame: the handler may context-switch away and
+    // this stub only returns MUCH later (after other threads took their own
+    // exceptions), so SPSR_EL1/ELR_EL1 must be reloaded from private storage.
+    "mrs x16, spsr_el1",
+    "str x16, [sp, #256]",
+    "mrs x16, elr_el1",
+    "str x16, [sp, #264]",
     "mov x0, sp",
     "bl sync_handler",
+    "ldr x16, [sp, #256]",
+    "msr spsr_el1, x16",
+    "ldr x16, [sp, #264]",
+    "msr elr_el1, x16",
     "ldr x17, [sp, #248]",
     "ldp x0, x1, [sp, #0]",
     "ldp x2, x3, [sp, #16]",
@@ -207,11 +211,17 @@ core::arch::global_asm!(
     "ldp x26, x27, [sp, #208]",
     "ldp x28, x29, [sp, #224]",
     "ldr x30, [sp, #240]",
-    "mov sp, x17",                  // restore the interrupted sp
+    "msr sp_el0, x17",              // restore the interrupted sp (SP_EL0)
     "eret",
     "irq_stub:",
-    "mrs x16, tpidr_el1",           // current thread's exception stack top
-    "mov x17, sp",                  // interrupted sp (IP1 scratch)
+    // The interrupted context may be EL1t (kernel + threads resumed via eret)
+    // or EL1h (threads spawned from inside a handler): pick the live sp bank.
+    "mrs x16, spsr_el1",            // interrupted PSTATE, set by the entry
+    "tbnz x16, #0, 9f",             // bit0 = SPSel: 1=EL1h, 0=EL1t
+    "mrs x17, sp_el0",              // EL1t: live sp is SP_EL0
+    "b 8f",
+    "9: mov x17, sp",               // EL1h: live sp is SP_EL1 (still live here)
+    "8: mrs x16, tpidr_el1",        // current thread's exception stack top
     "mov sp, x16",                  // switch to the exception stack
     "stp x0, x1, [sp, #0]",
     "stp x2, x3, [sp, #16]",
@@ -230,8 +240,16 @@ core::arch::global_asm!(
     "stp x28, x29, [sp, #224]",
     "str x30, [sp, #240]",
     "str x17, [sp, #248]",          // interrupted sp, for evidence
+    "mrs x16, spsr_el1",
+    "str x16, [sp, #256]",
+    "mrs x16, elr_el1",
+    "str x16, [sp, #264]",
     "mov x0, sp",
     "bl irq_handler",
+    "ldr x16, [sp, #256]",
+    "msr spsr_el1, x16",
+    "ldr x16, [sp, #264]",
+    "msr elr_el1, x16",
     "ldr x17, [sp, #248]",
     "ldp x0, x1, [sp, #0]",
     "ldp x2, x3, [sp, #16]",
@@ -249,8 +267,13 @@ core::arch::global_asm!(
     "ldp x26, x27, [sp, #208]",
     "ldp x28, x29, [sp, #224]",
     "ldr x30, [sp, #240]",
-    "mov sp, x17",                  // restore the interrupted sp
-    "eret",
+    "ldr x16, [sp, #256]",          // interrupted PSTATE from the frame
+    "tbnz x16, #0, 7f",
+    "ldr x17, [sp, #248]",
+    "msr sp_el0, x17",              // EL1t: restore SP_EL0
+    "b 6f",
+    "7: mov sp, x17",               // EL1h: restore the interrupted SP_EL1
+    "6: eret",
     "unhandled_stub:",
     "mrs x16, tpidr_el1",
     "mov sp, x16",
@@ -277,7 +300,11 @@ pub fn init() {
         asm!(
             "adrp x16, {exc_stack}",
             "add x16, x16, :lo12:{exc_stack}",
-            "add x16, x16, #4080",
+            // 288-byte headroom inside the 4 KiB array: the stubs write the
+            // frame at [tpidr .. tpidr+264], so the top must be len*8-288
+            // (same convention as context::Thread::spawn). The original
+            // #4080 overflowed the array into neighboring .bss statics.
+            "add x16, x16, #3808",
             "msr tpidr_el1, x16",
             exc_stack = sym EXCEPTION_STACK,
             options(nostack)
