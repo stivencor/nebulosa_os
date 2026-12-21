@@ -1,4 +1,4 @@
-﻿//! Nebulosa OS kernel entry point.
+//! Nebulosa OS kernel entry point.
 //!
 //! Boot path: Limine boot protocol (ADR-0002), shared across architectures.
 //! The glue translates Limine responses into `nebulosa_hal::boot::BootInfo`
@@ -346,18 +346,21 @@ fn kernel_main<W: Write>(port: &mut W) {
             let _ = writeln!(port, "[vaspace] FAIL: {e:?}");
         }
     }
-    // ---- [sched] NBL-28 smoke (aarch64): preemption. Two counting threads
-    // are evicted by the GICv3 timer IRQ via the scheduler hook and must
-    // alternate round-robin. Address-space isolation is verified separately
-    // (vaspace smoke); TTBR0-per-thread under preemption lands with NBL-23
-    // (userspace), where EL0/EL1 exceptions handle the switch.
+    // ---- [sched] NBL-28 smoke (aarch64): preemption with per-thread address
+    // spaces (union of NBL-25 + NBL-27). Two counting threads are evicted by
+    // the GICv3 timer IRQ via the scheduler hook and must alternate
+    // round-robin; each thread owns an AddressSpace with one scratch page at
+    // USER_VA, and switch_to swaps TTBR0 per thread, so each thread must only
+    // ever see its own scratch value (isolation maintained under preemption).
     #[cfg(target_arch = "aarch64")]
     {
         const S_BUDGET: u64 = 8;
+        const USER_VA: u64 = 0x0000_0000_1000_0000; // 256 MiB, L0 entry 0.
         static mut S_STACKS: [[u8; 16 * 1024]; 2] = [[0; 16 * 1024]; 2];
         static mut S_EXC: [[u64; 512]; 2] = [[0; 512]; 2];
         static mut S_CTX: [Option<nebulosa_aarch64::context::Context>; 2] = [None, None];
         static mut S_CTX_BOOT: Option<nebulosa_aarch64::context::Context> = None;
+        static mut S_VAS: [Option<nebulosa_aarch64::paging::AddressSpace>; 2] = [None, None];
         static mut S_CURRENT: usize = 0;
         static mut S_PREEMPTS: u64 = 0;
         static mut S_COUNTED: [u64; 2] = [0, 0];
@@ -369,6 +372,9 @@ fn kernel_main<W: Write>(port: &mut W) {
                 // Fresh stacks may start with IRQs masked: unmask.
                 core::arch::asm!("msr daifclr, #2", options(nostack));
                 loop {
+                    // Stamp our identity into OUR scratch page: only visible
+                    // through this thread's TTBR0 (checked after the smoke).
+                    (USER_VA as *mut u64).write_volatile(0xCAFE_0000 + my as u64);
                     (*core::ptr::addr_of_mut!(S_COUNTED))[my] += 1;
                 }
             }
@@ -400,25 +406,46 @@ fn kernel_main<W: Write>(port: &mut W) {
 
         // SAFETY: static stacks in .bss, kernel-lifetime; entries valid.
         unsafe {
+            // Per-thread user spaces: one scratch page each, so the preemption
+            // switches must keep thread 0's stamp out of thread 1's view.
+            let boot_vas = nebulosa_aarch64::paging::AddressSpace::current();
+            let va0 = nebulosa_aarch64::paging::AddressSpace::new(hhdm_offset, &mut frames)
+                .expect("vaspace A alloc");
+            let va1 = nebulosa_aarch64::paging::AddressSpace::new(hhdm_offset, &mut frames)
+                .expect("vaspace B alloc");
+            va0.map_user_page(hhdm_offset, USER_VA, 0xAAAA_0001, &mut frames)
+                .expect("map A");
+            va1.map_user_page(hhdm_offset, USER_VA, 0xBBBB_0002, &mut frames)
+                .expect("map B");
+            let va_roots = [va0.root(), va1.root()];
+            *core::ptr::addr_of_mut!(S_VAS[0]) = Some(va0);
+            *core::ptr::addr_of_mut!(S_VAS[1]) = Some(va1);
+
             // The boot context must carry a real exception-stack top: when
             // the hook resumes it, switch_to loads exc_stack_top into
-            // TPIDR_EL1; 0 here would make the next IRQ switch to SP=0.
-            let exc_boot = core::ptr::addr_of_mut!(
-                nebulosa_aarch64::exceptions::EXCEPTION_STACK) as u64
-                + 512 * 8 - 288;
-            *core::ptr::addr_of_mut!(S_CTX_BOOT) =
-                Some(nebulosa_aarch64::context::Context {
-                    saved_sp: 0,
-                    exc_stack_top: exc_boot,
-                });
+            // TPIDR_EL1; 0 here would make the next IRQ switch to SP=0. It
+            // also carries the boot TTBR0 root so the final switch restores
+            // the kernel's address space.
+            let exc_boot = core::ptr::addr_of_mut!(nebulosa_aarch64::exceptions::EXCEPTION_STACK)
+                as u64
+                + 512 * 8
+                - 288;
+            let boot_root = boot_vas.root();
+            *core::ptr::addr_of_mut!(S_CTX_BOOT) = Some(nebulosa_aarch64::context::Context {
+                saved_sp: 0,
+                exc_stack_top: exc_boot,
+                ttbr0: boot_root,
+            });
             let ta = nebulosa_aarch64::context::Thread::spawn(
                 &mut *core::ptr::addr_of_mut!(S_STACKS[0]),
                 &mut *core::ptr::addr_of_mut!(S_EXC[0]),
+                va_roots[0],
                 sched_thread,
             );
             let tb = nebulosa_aarch64::context::Thread::spawn(
                 &mut *core::ptr::addr_of_mut!(S_STACKS[1]),
                 &mut *core::ptr::addr_of_mut!(S_EXC[1]),
+                va_roots[1],
                 sched_thread,
             );
             (*core::ptr::addr_of_mut!(S_CTX))[0] = Some(ta.context);
@@ -432,18 +459,45 @@ fn kernel_main<W: Write>(port: &mut W) {
                 (*core::ptr::addr_of_mut!(S_CTX_BOOT)).as_mut().unwrap(),
                 (*core::ptr::addr_of_mut!(S_CTX))[0].as_mut().unwrap(),
             );
-            // Resumed from the hook once the budget was spent.
+            // Resumed from the hook once the budget was spent (and the hook's
+            // final switch_to already restored the boot TTBR0).
             core::arch::asm!("msr daifclr, #2", options(nostack));
             nebulosa_aarch64::timer::clear_hook();
             let [ca, cb] = *core::ptr::addr_of_mut!(S_COUNTED);
             let pa = *core::ptr::addr_of_mut!(S_PREEMPTS);
             if ca == 0 || cb == 0 {
-                let _ = writeln!(port, "[sched] aarch64 FAIL: no round-robin (counted {ca}/{cb})");
+                let _ = writeln!(
+                    port,
+                    "[sched] aarch64 FAIL: no round-robin (counted {ca}/{cb})"
+                );
+                nebulosa_aarch64::exit(1);
+            }
+            // Isolation check: through each thread's own TTBR0, the scratch
+            // page must hold exactly that thread's last stamp.
+            let mut isolated = true;
+            for (i, root) in va_roots.iter().enumerate() {
+                let vas = nebulosa_aarch64::paging::AddressSpace::from_root(*root);
+                // SAFETY: USER_VA is mapped in this space.
+                vas.switch_to();
+                // SAFETY: mapped and writable by the thread.
+                let got = (USER_VA as *const u64).read_volatile();
+                let want = 0xCAFE_0000 + i as u64;
+                if got != want {
+                    isolated = false;
+                    let _ = writeln!(
+                        port,
+                        "[sched] aarch64 FAIL: thread {i} page = {got:#x}, want {want:#x}"
+                    );
+                }
+            }
+            // SAFETY: restoring the captured boot root.
+            nebulosa_aarch64::paging::AddressSpace::from_root(boot_root).switch_to();
+            if !isolated {
                 nebulosa_aarch64::exit(1);
             }
             let _ = writeln!(
                 port,
-                "[sched] aarch64 preemption smoke passed: both threads counted ({ca}/{cb} loops), preempts {pa}"
+                "[sched] aarch64 preemption smoke passed: both threads counted ({ca}/{cb} loops), preempts {pa}, per-thread TTBR0 isolation OK"
             );
         }
     }

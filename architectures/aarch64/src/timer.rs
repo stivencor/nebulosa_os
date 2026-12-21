@@ -130,7 +130,10 @@ pub fn init(hhdm: u64) {
     // SGI/PPI frame: INTID 27 in Group1, priority 0, enabled. IPRIORITYR is
     // byte-per-INTID, so the aligned word covers INTIDs 24..27.
     wr32(GICR_SGI_IGROUPR0, 1 << TIMER_INTID);
-    wr32(GICR_SGI_IPRIORITYR + (TIMER_INTID / 4) as u64 * 4, 0x0000_0000);
+    wr32(
+        GICR_SGI_IPRIORITYR + (TIMER_INTID / 4) as u64 * 4,
+        0x0000_0000,
+    );
     wr32(GICR_SGI_ISENABLER0, 1 << TIMER_INTID);
     // CPU interface over system registers: SRE first, then priority mask
     // and Group1 enable.

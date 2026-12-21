@@ -68,6 +68,18 @@ impl AddressSpace {
         }
     }
 
+    /// The root table's physical address (TTBR0_EL1 BADDR form), for saving
+    /// in a thread's saved context (NBL-28 preemption).
+    pub fn root(&self) -> u64 {
+        self.root_phys
+    }
+
+    /// Wraps a previously captured root (e.g. a saved thread context's TTBR0)
+    /// so the standard switch path can restore it.
+    pub fn from_root(root: u64) -> Self {
+        Self { root_phys: root }
+    }
+
     /// Creates an empty user address space: one zeroed L0 root frame.
     pub fn new(hhdm: u64, alloc: &mut dyn PhysicalFrameAllocator) -> Result<Self, PagingError> {
         let frame = alloc.alloc_frame().ok_or(PagingError::FrameExhausted)?;

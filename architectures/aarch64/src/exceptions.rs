@@ -144,7 +144,7 @@ core::arch::global_asm!(
     ".balign 128; b unhandled_stub", // 0x180 cur EL SP0 serr
     ".balign 128; b sync_stub",      // 0x200 cur EL SPx sync
     ".balign 128; b irq_stub",       // 0x280 cur EL SPx irq
-    ".balign 128; b irq_stub", // 0x300 cur EL SPx fiq
+    ".balign 128; b irq_stub",       // 0x300 cur EL SPx fiq
     ".balign 128; b unhandled_stub", // 0x380 cur EL SPx serr
     ".balign 128; b unhandled_stub", // 0x400 lower EL A64 sync
     ".balign 128; b unhandled_stub", // 0x480 lower EL A64 irq
@@ -159,11 +159,11 @@ core::arch::global_asm!(
     // fires on the boot path). A guest sync from an EL1h thread would restore
     // the wrong bank - but guest syncs from threads are fatal in this spike
     // (BRK from EL1h would loop: upgrade when EL0/EL1 exceptions land, NBL-23).
-    "mrs x16, tpidr_el1",           // current thread's exception stack top
-    "mrs x17, sp_el0",              // interrupted sp: kernel runs EL1t, so the
-                                    // live sp is SP_EL0 (QEMU forces M=EL1h on
-                                    // entry, so `mov sp` here is SP_EL1 junk)
-    "mov sp, x16",                  // switch to the exception stack
+    "mrs x16, tpidr_el1", // current thread's exception stack top
+    "mrs x17, sp_el0",    // interrupted sp: kernel runs EL1t, so the
+    // live sp is SP_EL0 (QEMU forces M=EL1h on
+    // entry, so `mov sp` here is SP_EL1 junk)
+    "mov sp, x16", // switch to the exception stack
     "stp x0, x1, [sp, #0]",
     "stp x2, x3, [sp, #16]",
     "stp x4, x5, [sp, #32]",
@@ -180,7 +180,7 @@ core::arch::global_asm!(
     "stp x26, x27, [sp, #208]",
     "stp x28, x29, [sp, #224]",
     "str x30, [sp, #240]",
-    "str x17, [sp, #248]",          // interrupted sp, for evidence
+    "str x17, [sp, #248]", // interrupted sp, for evidence
     // ERET state goes in the frame: the handler may context-switch away and
     // this stub only returns MUCH later (after other threads took their own
     // exceptions), so SPSR_EL1/ELR_EL1 must be reloaded from private storage.
@@ -211,18 +211,18 @@ core::arch::global_asm!(
     "ldp x26, x27, [sp, #208]",
     "ldp x28, x29, [sp, #224]",
     "ldr x30, [sp, #240]",
-    "msr sp_el0, x17",              // restore the interrupted sp (SP_EL0)
+    "msr sp_el0, x17", // restore the interrupted sp (SP_EL0)
     "eret",
     "irq_stub:",
     // The interrupted context may be EL1t (kernel + threads resumed via eret)
     // or EL1h (threads spawned from inside a handler): pick the live sp bank.
-    "mrs x16, spsr_el1",            // interrupted PSTATE, set by the entry
-    "tbnz x16, #0, 9f",             // bit0 = SPSel: 1=EL1h, 0=EL1t
-    "mrs x17, sp_el0",              // EL1t: live sp is SP_EL0
+    "mrs x16, spsr_el1", // interrupted PSTATE, set by the entry
+    "tbnz x16, #0, 9f",  // bit0 = SPSel: 1=EL1h, 0=EL1t
+    "mrs x17, sp_el0",   // EL1t: live sp is SP_EL0
     "b 8f",
-    "9: mov x17, sp",               // EL1h: live sp is SP_EL1 (still live here)
-    "8: mrs x16, tpidr_el1",        // current thread's exception stack top
-    "mov sp, x16",                  // switch to the exception stack
+    "9: mov x17, sp",        // EL1h: live sp is SP_EL1 (still live here)
+    "8: mrs x16, tpidr_el1", // current thread's exception stack top
+    "mov sp, x16",           // switch to the exception stack
     "stp x0, x1, [sp, #0]",
     "stp x2, x3, [sp, #16]",
     "stp x4, x5, [sp, #32]",
@@ -239,7 +239,7 @@ core::arch::global_asm!(
     "stp x26, x27, [sp, #208]",
     "stp x28, x29, [sp, #224]",
     "str x30, [sp, #240]",
-    "str x17, [sp, #248]",          // interrupted sp, for evidence
+    "str x17, [sp, #248]", // interrupted sp, for evidence
     "mrs x16, spsr_el1",
     "str x16, [sp, #256]",
     "mrs x16, elr_el1",
@@ -267,12 +267,12 @@ core::arch::global_asm!(
     "ldp x26, x27, [sp, #208]",
     "ldp x28, x29, [sp, #224]",
     "ldr x30, [sp, #240]",
-    "ldr x16, [sp, #256]",          // interrupted PSTATE from the frame
+    "ldr x16, [sp, #256]", // interrupted PSTATE from the frame
     "tbnz x16, #0, 7f",
     "ldr x17, [sp, #248]",
-    "msr sp_el0, x17",              // EL1t: restore SP_EL0
+    "msr sp_el0, x17", // EL1t: restore SP_EL0
     "b 6f",
-    "7: mov sp, x17",               // EL1h: restore the interrupted SP_EL1
+    "7: mov sp, x17", // EL1h: restore the interrupted SP_EL1
     "6: eret",
     "unhandled_stub:",
     "mrs x16, tpidr_el1",

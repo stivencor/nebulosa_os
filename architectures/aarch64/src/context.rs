@@ -14,11 +14,14 @@
 use core::arch::asm;
 
 /// Saved machine state of a switched-out thread: stack pointer + the top of
-/// its private exception stack (loaded into TPIDR_EL1 on resume).
+/// its private exception stack (loaded into TPIDR_EL1 on resume) + the user
+/// address-space root to load into TTBR0_EL1 on resume (NBL-28: preemption
+/// must keep each thread's mappings active).
 #[repr(C)]
 pub struct Context {
     pub saved_sp: u64,
     pub exc_stack_top: u64,
+    pub ttbr0: u64,
 }
 
 /// A thread: stack + saved context.
@@ -38,6 +41,7 @@ impl<'a> Thread<'a> {
     pub unsafe fn spawn(
         stack: &'a mut [u8],
         exc_stack: &'a mut [u64],
+        ttbr0: u64,
         entry: extern "C" fn(),
     ) -> Self {
         let base = stack.as_mut_ptr() as u64;
@@ -62,6 +66,7 @@ impl<'a> Thread<'a> {
                 // of headroom inside the array. len() is ELEMENTS (u64); the
                 // top must be computed in bytes (len * 8).
                 exc_stack_top: exc_base + exc_stack.len() as u64 * 8 - 288,
+                ttbr0,
             },
         }
     }
@@ -71,12 +76,18 @@ impl<'a> Thread<'a> {
 ///
 /// # Safety
 /// Both threads' stacks must be exclusively owned and valid; the caller must
-/// not touch either stack except through the Thread API.
+/// not touch either stack except through the Thread API. Code across the
+/// switch must only touch kernel-half mappings or mappings valid in `to`'s
+/// address space.
 #[inline(never)]
 pub unsafe fn switch_to(from: &mut Context, to: &mut Context) {
     // SAFETY: x0/x1 point at valid Contexts; the asm swaps the callee-saved
-    // set and the stack pointer symmetrically, and retargets TPIDR_EL1 so the
-    // vector-table stubs use the destination thread's exception stack.
+    // set and the stack pointer symmetrically, retargets TPIDR_EL1 so the
+    // vector-table stubs use the destination thread's exception stack, and
+    // swaps TTBR0 with a full EL1 TLB flush (vmalle1is) so the resumed thread
+    // sees only its own user mappings (the kernel half is TTBR1, shared by
+    // hardware). The flush makes stale user translations impossible without
+    // ASIDs; NBL-23 replaces it with per-space ASIDs.
     asm!(
         "stp x19, x20, [sp, #-16]!",
         "stp x21, x22, [sp, #-16]!",
@@ -86,8 +97,17 @@ pub unsafe fn switch_to(from: &mut Context, to: &mut Context) {
         "stp x29, x30, [sp, #-16]!",
         "mov x16, sp",
         "str x16, [x0]", // from->saved_sp
+        "mrs x17, ttbr0_el1",
+        "and x17, x17, #0x0000fffffffff000",
+        "str x17, [x0, #16]", // from->ttbr0
         "ldr x17, [x1, #8]", // to->exc_stack_top
         "msr tpidr_el1, x17",
+        "ldr x17, [x1, #16]", // to->ttbr0
+        "msr ttbr0_el1, x17",
+        "dsb ish",
+        "tlbi vmalle1is",
+        "dsb ish",
+        "isb",
         "ldr x16, [x1]", // to->saved_sp
         "mov sp, x16",
         "ldp x29, x30, [sp], #16",
