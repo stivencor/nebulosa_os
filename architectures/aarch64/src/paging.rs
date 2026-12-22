@@ -68,6 +68,18 @@ impl AddressSpace {
         }
     }
 
+    /// The root table's physical address (TTBR0_EL1 BADDR form), for saving
+    /// in a thread's saved context (NBL-28 preemption).
+    pub fn root(&self) -> u64 {
+        self.root_phys
+    }
+
+    /// Wraps a previously captured root (e.g. a saved thread context's TTBR0)
+    /// so the standard switch path can restore it.
+    pub fn from_root(root: u64) -> Self {
+        Self { root_phys: root }
+    }
+
     /// Creates an empty user address space: one zeroed L0 root frame.
     pub fn new(hhdm: u64, alloc: &mut dyn PhysicalFrameAllocator) -> Result<Self, PagingError> {
         let frame = alloc.alloc_frame().ok_or(PagingError::FrameExhausted)?;
@@ -123,6 +135,61 @@ impl AddressSpace {
             // kernel descriptors; bit1=0 faults with a level-3 translation
             // fault in this walker (verified empirically, NBL-27).
             let attrs = DESC_VALID | DESC_AF | DESC_SH_INNER | DESC_PXN | 0b10;
+            table.add(i3).write_volatile(page.0 | attrs);
+        }
+        barrier_after_table_write();
+        Ok(())
+    }
+
+    /// NBL-23: maps one 4 KiB user page holding `bytes` (zero-padded),
+    /// accessible from EL0. W^X by `exec`: true → read-only + executable
+    /// (user code, AP=11, PXN=0); false → writable + eXecute-never (user
+    /// data/stack, AP=01, PXN=1). The frame is zeroed first so content
+    /// beyond `bytes` is deterministic.
+    pub fn map_user_page_el0(
+        &self,
+        hhdm: u64,
+        va: u64,
+        bytes: &[u8],
+        exec: bool,
+        alloc: &mut dyn PhysicalFrameAllocator,
+    ) -> Result<(), PagingError> {
+        let i0 = ((va >> 39) & 0x1FF) as usize;
+        let i1 = ((va >> 30) & 0x1FF) as usize;
+        let i2 = ((va >> 21) & 0x1FF) as usize;
+        let i3 = ((va >> 12) & 0x1FF) as usize;
+        // SAFETY: root and chained tables are frames we own, reached via the
+        // HHDM (RAM only); the data frame is zeroed and filled before any
+        // mapping exists.
+        unsafe {
+            let mut table = (hhdm + self.root_phys) as *mut u64;
+            for &idx in &[i0, i1, i2] {
+                let desc = table.add(idx).read_volatile();
+                let next = if desc & DESC_VALID != 0 {
+                    (hhdm + (desc & 0x0000_FFFF_FFFF_F000)) as *mut u64
+                } else {
+                    let t = alloc.alloc_frame().ok_or(PagingError::FrameExhausted)?;
+                    let t_va = (hhdm + t.0) as *mut u64;
+                    for i in 0..512u64 {
+                        t_va.add(i as usize).write_volatile(0);
+                    }
+                    table.add(idx).write_volatile(t.0 | 0b11);
+                    t_va
+                };
+                table = next;
+            }
+            let page = alloc.alloc_frame().ok_or(PagingError::FrameExhausted)?;
+            let p = (hhdm + page.0) as *mut u8;
+            core::ptr::write_bytes(p, 0, 4096);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len().min(4096));
+            // L3 leaves carry bit1=1 (NBL-27 finding). AP encoding: AP[2:1]
+            // = 01 (bit6) → RW EL1+EL0; = 11 (bits 53+6) → RO EL1+EL0.
+            let mut attrs = DESC_VALID | DESC_AF | DESC_SH_INNER | 0b10;
+            if exec {
+                attrs |= (1 << 53) | (1 << 6); // RO both, PXN clear: EL0 exec
+            } else {
+                attrs |= DESC_PXN | (1 << 6); // RW both, no exec anywhere
+            }
             table.add(i3).write_volatile(page.0 | attrs);
         }
         barrier_after_table_write();
@@ -257,7 +324,43 @@ pub fn map_and_verify(
     }
 }
 
-fn fmt_hex(mut v: u64, buf: &mut [u8]) -> &str {
+/// Maps a 2 MiB block at `va` (in the kernel image's L1 slot, bits[38:30] =
+/// 510) over physical `phys` in the live TTBR1 tables. Used for device MMIO:
+/// the HHDM covers RAM only (NBL-17 lesson). QEMU TCG ignores cacheability
+/// attributes, so AttrIndx=0 (normal) is acceptable here; real hardware will
+/// need a Device MAIR index.
+pub fn map_kernel_block(hhdm: u64, va: u64, phys: u64) -> Result<(), PagingError> {
+    let i2 = ((va >> 21) & 0x1FF) as usize;
+    // SAFETY: reading/writing the live TTBR1 tables through the HHDM; the
+    // target L2 slot is checked empty first.
+    unsafe {
+        let l0 = (hhdm + read_ttbr1()) as *mut u64;
+        let d0 = l0.add(511).read_volatile();
+        if d0 & 1 == 0 {
+            return Err(PagingError::MapFailed);
+        }
+        let l1 = (hhdm + (d0 & 0x0000_FFFF_FFFF_F000)) as *mut u64;
+        let d1 = l1.add(510).read_volatile();
+        if d1 & 1 == 0 {
+            return Err(PagingError::MapFailed);
+        }
+        let l2 = (hhdm + (d1 & 0x0000_FFFF_FFFF_F000)) as *mut u64;
+        if l2.add(i2).read_volatile() & 1 != 0 {
+            return Err(PagingError::MapFailed);
+        }
+        let attrs = DESC_VALID | DESC_AF | DESC_SH_INNER | DESC_PXN;
+        l2.add(i2).write_volatile(phys | attrs);
+    }
+    barrier_after_table_write();
+    Ok(())
+}
+
+/// Hex formatting for console diagnostics (shared with other modules).
+pub fn fmt_hex(v: u64, buf: &mut [u8]) -> &str {
+    fmt_hex_priv(v, buf)
+}
+
+fn fmt_hex_priv(mut v: u64, buf: &mut [u8]) -> &str {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut i = buf.len();
     if v == 0 {

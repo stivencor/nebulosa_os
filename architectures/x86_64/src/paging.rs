@@ -220,6 +220,46 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Maps one 4 KiB user page at `va` holding `bytes` (zero-padded to the
+    /// page; the frame is zeroed first so the spike has deterministic content
+    /// beyond `bytes`). W^X policy by `exec`: true → read-only + executable
+    /// (user code); false → writable + no-execute (user data/stack).
+    pub fn map_user_bytes(
+        &self,
+        hhdm: u64,
+        va: u64,
+        bytes: &[u8],
+        exec: bool,
+        alloc: &mut dyn PhysicalFrameAllocator,
+    ) -> Result<(), PagingError> {
+        let mut src = FrameSource(alloc);
+        let frame = src.allocate_frame().ok_or(PagingError::FrameExhausted)?;
+        // SAFETY: hhdm covers the freshly allocated frame; it is zeroed then
+        // filled with `bytes` before any mapping exists.
+        unsafe {
+            let p = (hhdm + frame.start_address().as_u64()) as *mut u8;
+            core::ptr::write_bytes(p, 0, 4096);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len().min(4096));
+        }
+        // SAFETY: the frame is exclusively ours; the user VA has no prior
+        // mapping (the inherited kernel L4 has an empty user half).
+        unsafe {
+            let mut mapper = self.mapper(hhdm);
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+            let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            if exec {
+                // Read-only + executable for ring 3 (W^X: no writable exec).
+            } else {
+                flags |= PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+            }
+            mapper
+                .map_to(page, frame, flags, &mut src)
+                .map_err(|_| PagingError::MapFailed)?
+                .flush();
+        }
+        Ok(())
+    }
+
     /// Loads this address space (CR3 write; non-global TLB entries flushed).
     ///
     /// # Safety

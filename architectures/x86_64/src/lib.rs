@@ -15,6 +15,7 @@ pub mod interrupts;
 pub mod paging;
 pub mod serial;
 pub mod timer;
+pub mod userland;
 
 use core::fmt::Write;
 pub use serial::serial;

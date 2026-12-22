@@ -2,7 +2,7 @@
 //!
 //! Boot path: Limine boot protocol (ADR-0002), shared across architectures.
 //! The glue translates Limine responses into `nebulosa_hal::boot::BootInfo`
-//! (NBL-4) — provider types never leave this file. Architecture-specific
+//! (NBL-4) â€” provider types never leave this file. Architecture-specific
 //! pieces (serial, QEMU exit) live in the per-arch modules below.
 
 #![no_std]
@@ -34,7 +34,7 @@ static MEMMAP_REQ: MemmapRequest = MemmapRequest::new();
 #[link_section = ".limine_requests"]
 static FB_REQ: FramebufferRequest = FramebufferRequest::new();
 // NBL-17: the default Limine stack is too small for kernel_main's ~6 KiB
-// regions buffer plus exception frames — the sync stub data-aborted one page
+// regions buffer plus exception frames â€” the sync stub data-aborted one page
 // past the mapped stack (FAR=0x80041000, ESR 0x96000047).
 #[used]
 #[link_section = ".limine_requests"]
@@ -61,7 +61,7 @@ fn map_region_type(t: u64) -> MemoryRegionType {
 }
 
 /// Shared boot glue: build the `hal::BootInfo`, then run the ordered init
-/// sequence (memory map → frame allocator → smoke) — NBL-12.
+/// sequence (memory map â†’ frame allocator â†’ smoke) â€” NBL-12.
 fn kernel_main<W: Write>(port: &mut W) {
     if !BASE_REVISION.is_supported() {
         let _ = writeln!(
@@ -196,10 +196,10 @@ fn kernel_main<W: Write>(port: &mut W) {
     // ---- [mem] smoke: allocator exercises on real boot memory.
     let a = frames.alloc();
     let b = frames.alloc_contiguous(2);
-    let _ = writeln!(port, "[mem] smoke: alloc → {:?}", a.map(|p| p.as_u64()));
+    let _ = writeln!(port, "[mem] smoke: alloc â†’ {:?}", a.map(|p| p.as_u64()));
     let _ = writeln!(
         port,
-        "[mem] smoke: alloc_contiguous(2) → {:?}",
+        "[mem] smoke: alloc_contiguous(2) â†’ {:?}",
         b.map(|p| p.as_u64())
     );
     if let Some(a) = a {
@@ -332,7 +332,7 @@ fn kernel_main<W: Write>(port: &mut W) {
     }
     // ---- [vaspace] NBL-27 smoke (aarch64): two TTBR0 user address spaces
     // map the SAME low VA with different values; direct switches must show
-    // only each space's own value (isolation). Alternation is direct — aarch64
+    // only each space's own value (isolation). Alternation is direct â€” aarch64
     // has no preemption timer yet, so no scheduler hook exists here.
     #[cfg(target_arch = "aarch64")]
     match nebulosa_aarch64::paging::vaspace_smoke(hhdm_offset, &mut frames) {
@@ -346,8 +346,218 @@ fn kernel_main<W: Write>(port: &mut W) {
             let _ = writeln!(port, "[vaspace] FAIL: {e:?}");
         }
     }
+    // ---- [sched] NBL-28 smoke (aarch64): preemption with per-thread address
+    // spaces (union of NBL-25 + NBL-27). Two counting threads are evicted by
+    // the GICv3 timer IRQ via the scheduler hook and must alternate
+    // round-robin; each thread owns an AddressSpace with one scratch page at
+    // USER_VA, and switch_to swaps TTBR0 per thread, so each thread must only
+    // ever see its own scratch value (isolation maintained under preemption).
     #[cfg(target_arch = "aarch64")]
-    let _ = (&hhdm_offset, &mut frames);
+    {
+        const S_BUDGET: u64 = 8;
+        const USER_VA: u64 = 0x0000_0000_1000_0000; // 256 MiB, L0 entry 0.
+        static mut S_STACKS: [[u8; 16 * 1024]; 2] = [[0; 16 * 1024]; 2];
+        static mut S_EXC: [[u64; 512]; 2] = [[0; 512]; 2];
+        static mut S_CTX: [Option<nebulosa_aarch64::context::Context>; 2] = [None, None];
+        static mut S_CTX_BOOT: Option<nebulosa_aarch64::context::Context> = None;
+        static mut S_VAS: [Option<nebulosa_aarch64::paging::AddressSpace>; 2] = [None, None];
+        static mut S_CURRENT: usize = 0;
+        static mut S_PREEMPTS: u64 = 0;
+        static mut S_COUNTED: [u64; 2] = [0, 0];
+
+        extern "C" fn sched_thread() {
+            // SAFETY: static mut, single-core spike.
+            unsafe {
+                let my = *core::ptr::addr_of_mut!(S_CURRENT);
+                // Fresh stacks may start with IRQs masked: unmask.
+                core::arch::asm!("msr daifclr, #2", options(nostack));
+                loop {
+                    // Stamp our identity into OUR scratch page: only visible
+                    // through this thread's TTBR0 (checked after the smoke).
+                    (USER_VA as *mut u64).write_volatile(0xCAFE_0000 + my as u64);
+                    (*core::ptr::addr_of_mut!(S_COUNTED))[my] += 1;
+                }
+            }
+        }
+
+        // Preemption hook: switches away from the interrupted thread to the
+        // other one (its handler frame stays frozen on its private exception
+        // stack until it is resumed), and back to the boot stack once the
+        // budget is spent.
+        extern "C" fn sched_hook() {
+            // SAFETY: static mut, single-core spike; IRQs masked in handler.
+            unsafe {
+                let cur = *core::ptr::addr_of_mut!(S_CURRENT);
+                *core::ptr::addr_of_mut!(S_PREEMPTS) += 1;
+                let from = (*core::ptr::addr_of_mut!(S_CTX))[cur].as_mut().unwrap();
+                if *core::ptr::addr_of_mut!(S_PREEMPTS) >= S_BUDGET {
+                    let boot = (*core::ptr::addr_of_mut!(S_CTX_BOOT)).as_mut().unwrap();
+                    nebulosa_aarch64::context::switch_to(from, boot);
+                    // Unreachable: the boot context never resumes these.
+                }
+                let next = 1 - cur;
+                *core::ptr::addr_of_mut!(S_CURRENT) = next;
+                let to = (*core::ptr::addr_of_mut!(S_CTX))[next].as_mut().unwrap();
+                nebulosa_aarch64::context::switch_to(from, to);
+            }
+        }
+
+        nebulosa_aarch64::timer::init(hhdm_offset);
+
+        // SAFETY: static stacks in .bss, kernel-lifetime; entries valid.
+        unsafe {
+            // Per-thread user spaces: one scratch page each, so the preemption
+            // switches must keep thread 0's stamp out of thread 1's view.
+            let boot_vas = nebulosa_aarch64::paging::AddressSpace::current();
+            let va0 = nebulosa_aarch64::paging::AddressSpace::new(hhdm_offset, &mut frames)
+                .expect("vaspace A alloc");
+            let va1 = nebulosa_aarch64::paging::AddressSpace::new(hhdm_offset, &mut frames)
+                .expect("vaspace B alloc");
+            va0.map_user_page(hhdm_offset, USER_VA, 0xAAAA_0001, &mut frames)
+                .expect("map A");
+            va1.map_user_page(hhdm_offset, USER_VA, 0xBBBB_0002, &mut frames)
+                .expect("map B");
+            let va_roots = [va0.root(), va1.root()];
+            *core::ptr::addr_of_mut!(S_VAS[0]) = Some(va0);
+            *core::ptr::addr_of_mut!(S_VAS[1]) = Some(va1);
+
+            // The boot context must carry a real exception-stack top: when
+            // the hook resumes it, switch_to loads exc_stack_top into
+            // TPIDR_EL1; 0 here would make the next IRQ switch to SP=0. It
+            // also carries the boot TTBR0 root so the final switch restores
+            // the kernel's address space.
+            let exc_boot = core::ptr::addr_of_mut!(nebulosa_aarch64::exceptions::EXCEPTION_STACK)
+                as u64
+                + 512 * 8
+                - 288;
+            let boot_root = boot_vas.root();
+            *core::ptr::addr_of_mut!(S_CTX_BOOT) = Some(nebulosa_aarch64::context::Context {
+                saved_sp: 0,
+                exc_stack_top: exc_boot,
+                ttbr0: boot_root,
+            });
+            let ta = nebulosa_aarch64::context::Thread::spawn(
+                &mut *core::ptr::addr_of_mut!(S_STACKS[0]),
+                &mut *core::ptr::addr_of_mut!(S_EXC[0]),
+                va_roots[0],
+                sched_thread,
+            );
+            let tb = nebulosa_aarch64::context::Thread::spawn(
+                &mut *core::ptr::addr_of_mut!(S_STACKS[1]),
+                &mut *core::ptr::addr_of_mut!(S_EXC[1]),
+                va_roots[1],
+                sched_thread,
+            );
+            (*core::ptr::addr_of_mut!(S_CTX))[0] = Some(ta.context);
+            (*core::ptr::addr_of_mut!(S_CTX))[1] = Some(tb.context);
+
+            // Mask IRQs across hook registration + bootstrap (same contract
+            // as the x86_64 smokes); the thread entry unmasks them.
+            core::arch::asm!("msr daifset, #2", options(nostack));
+            nebulosa_aarch64::timer::set_hook(sched_hook);
+            nebulosa_aarch64::context::switch_to(
+                (*core::ptr::addr_of_mut!(S_CTX_BOOT)).as_mut().unwrap(),
+                (*core::ptr::addr_of_mut!(S_CTX))[0].as_mut().unwrap(),
+            );
+            // Resumed from the hook once the budget was spent (and the hook's
+            // final switch_to already restored the boot TTBR0).
+            core::arch::asm!("msr daifclr, #2", options(nostack));
+            nebulosa_aarch64::timer::clear_hook();
+            let [ca, cb] = *core::ptr::addr_of_mut!(S_COUNTED);
+            let pa = *core::ptr::addr_of_mut!(S_PREEMPTS);
+            if ca == 0 || cb == 0 {
+                let _ = writeln!(
+                    port,
+                    "[sched] aarch64 FAIL: no round-robin (counted {ca}/{cb})"
+                );
+                nebulosa_aarch64::exit(1);
+            }
+            // Isolation check: through each thread's own TTBR0, the scratch
+            // page must hold exactly that thread's last stamp.
+            let mut isolated = true;
+            for (i, root) in va_roots.iter().enumerate() {
+                let vas = nebulosa_aarch64::paging::AddressSpace::from_root(*root);
+                // SAFETY: USER_VA is mapped in this space.
+                vas.switch_to();
+                // SAFETY: mapped and writable by the thread.
+                let got = (USER_VA as *const u64).read_volatile();
+                let want = 0xCAFE_0000 + i as u64;
+                if got != want {
+                    isolated = false;
+                    let _ = writeln!(
+                        port,
+                        "[sched] aarch64 FAIL: thread {i} page = {got:#x}, want {want:#x}"
+                    );
+                }
+            }
+            // SAFETY: restoring the captured boot root.
+            nebulosa_aarch64::paging::AddressSpace::from_root(boot_root).switch_to();
+            if !isolated {
+                nebulosa_aarch64::exit(1);
+            }
+            let _ = writeln!(
+                port,
+                "[sched] aarch64 preemption smoke passed: both threads counted ({ca}/{cb} loops), preempts {pa}, per-thread TTBR0 isolation OK"
+            );
+        }
+
+        // ---- [user] NBL-23 smoke (aarch64): first EL0 process. The user
+        // program loops: increment its counter page (x19 seeded by the
+        // kernel), then svc 0 with x8=1 (write) and x0=counter VA. The SVC
+        // dispatcher logs each write and after 3 round-trips rewrites the
+        // exception frame (SPSR=EL1t, ELR=resume, sp_saved=kernel SP) so the
+        // stub's eret lands back in the kernel — this call never returns.
+        {
+            const USER_CODE_VA: u64 = 0x4000_0000;
+            const USER_DATA_VA: u64 = 0x4000_1000;
+            const USER_STACK_VA: u64 = 0x4000_2000;
+
+            let user = match nebulosa_aarch64::paging::AddressSpace::new(hhdm_offset, &mut frames) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = writeln!(port, "[user] FAIL: new: {e:?}");
+                    nebulosa_aarch64::exit(1);
+                }
+            };
+            if let Err(e) = user.map_user_page_el0(
+                hhdm_offset,
+                USER_CODE_VA,
+                &nebulosa_aarch64::userland::USER_CODE,
+                true,
+                &mut frames,
+            ) {
+                let _ = writeln!(port, "[user] FAIL: map code: {e:?}");
+                nebulosa_aarch64::exit(1);
+            }
+            if let Err(e) =
+                user.map_user_page_el0(hhdm_offset, USER_DATA_VA, &[0u8; 8], false, &mut frames)
+            {
+                let _ = writeln!(port, "[user] FAIL: map data: {e:?}");
+                nebulosa_aarch64::exit(1);
+            }
+            if let Err(e) =
+                user.map_user_page_el0(hhdm_offset, USER_STACK_VA, &[], false, &mut frames)
+            {
+                let _ = writeln!(port, "[user] FAIL: map stack: {e:?}");
+                nebulosa_aarch64::exit(1);
+            }
+            let _ = writeln!(port, "[user] entering EL0 at {USER_CODE_VA:#x}");
+            // SAFETY: the code/data/stack pages are mapped EL0-accessible in
+            // the process space (active below); the user never returns — the
+            // exit path resumes in userland's kernel tail.
+            unsafe {
+                user.switch_to();
+                let ksp: u64;
+                core::arch::asm!("mov {}, sp", out(reg) ksp, options(nostack));
+                nebulosa_aarch64::userland::enter_el0(
+                    USER_CODE_VA,
+                    USER_STACK_VA + 0x1000,
+                    USER_DATA_VA,
+                    ksp,
+                );
+            }
+        }
+    }
 
     // ---- [x86_64] timer + scheduler + address-space smokes (NBL-15/25/27).
     #[cfg(target_arch = "x86_64")]
@@ -571,7 +781,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                     (*core::ptr::addr_of_mut!(AS_CTX_BOOT)).as_mut().unwrap(),
                     (*core::ptr::addr_of_mut!(AS_CTX))[0].as_mut().unwrap(),
                 );
-                // Resumed from the hook; CR3 is the last running thread's —
+                // Resumed from the hook; CR3 is the last running thread's â€”
                 // restore the boot address space before anything else.
                 let boot = (*core::ptr::addr_of_mut!(AS_BOOT_SPACE)).as_ref().unwrap();
                 // The boot tables were active at kernel entry.
@@ -592,6 +802,71 @@ fn kernel_main<W: Write>(port: &mut W) {
                     port,
                     "[vaspace] isolation smoke passed: {preempts} preempts, both threads read their own value through VA {USER_VA:#x}"
                 );
+            }
+        }
+
+        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The
+        // user program loops: increment its counter page, then int 0x80 with
+        // rax=1 (write) and rdi=counter VA. The dispatcher logs each write;
+        // after 3 round-trips it rewrites the return frame and the kernel
+        // regains control (userland::user_smoke_after prints [ready] and
+        // exits) — so this call never returns.
+        {
+            const USER_CODE_VA: u64 = 0x4000_0000;
+            const USER_DATA_VA: u64 = 0x4000_1000;
+            const USER_STACK_VA: u64 = 0x4000_2000;
+            // loop:                      @ +0
+            //   inc qword [DATA]         @ +0    (48 FF 04 25 disp32)
+            //   mov eax, 1               @ +8    (write nr)
+            //   mov rdi, DATA            @ +13
+            //   mov esi, 8               @ +23
+            //   int 0x80                 @ +28
+            //   jmp loop                 @ +30   (rel8 = -32 = 0xE0)
+            static USER_CODE: [u8; 32] = {
+                let d32 = (USER_DATA_VA as u32).to_le_bytes();
+                let d64 = USER_DATA_VA.to_le_bytes();
+                [
+                    0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2], d32[3], 0xB8, 0x01, 0x00, 0x00,
+                    0x00, 0x48, 0xBF, d64[0], d64[1], d64[2], d64[3], d64[4], d64[5], d64[6],
+                    d64[7], 0xBE, 0x08, 0x00, 0x00, 0x00, 0xCD, 0x80, 0xEB, 0xE0,
+                ]
+            };
+
+            let user = nebulosa_x86_64::userland::init();
+            let proc = match nebulosa_x86_64::paging::AddressSpace::from_active(
+                hhdm_offset,
+                &mut frames,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = writeln!(port, "[user] FAIL: from_active: {e:?}");
+                    nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                }
+            };
+            if let Err(e) =
+                proc.map_user_bytes(hhdm_offset, USER_CODE_VA, &USER_CODE, true, &mut frames)
+            {
+                let _ = writeln!(port, "[user] FAIL: map code: {e:?}");
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            if let Err(e) =
+                proc.map_user_bytes(hhdm_offset, USER_DATA_VA, &[0u8; 8], false, &mut frames)
+            {
+                let _ = writeln!(port, "[user] FAIL: map data: {e:?}");
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            if let Err(e) = proc.map_user_bytes(hhdm_offset, USER_STACK_VA, &[], false, &mut frames)
+            {
+                let _ = writeln!(port, "[user] FAIL: map stack: {e:?}");
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            let _ = writeln!(port, "[user] entering ring 3 at {USER_CODE_VA:#x}");
+            // SAFETY: the code/data/stack pages are mapped in the process
+            // space (switched below); the user never returns — the exit path
+            // resumes in userland's kernel tail.
+            unsafe {
+                proc.switch_to();
+                nebulosa_x86_64::userland::enter_user(&user, USER_CODE_VA, USER_STACK_VA + 0x1000);
             }
         }
     }
@@ -615,11 +890,12 @@ mod arch {
         let mut port = serial();
         let _ = writeln!(port, "Nebulosa OS x86_64 boot OK (hal::BootInfo)");
         interrupts::init();
-        kernel_main(&mut port);
         // NBL-16 smoke: a deliberate int3 must be handled by the IDT and
-        // execution continues right past it.
+        // execution continues right past it. Runs BEFORE kernel_main so the
+        // NBL-23 user smoke can end the boot from inside its dispatcher.
         nebulosa_x86_64::trigger_breakpoint();
         let _ = writeln!(port, "[int] breakpoint smoke passed");
+        kernel_main(&mut port);
         let _ = writeln!(port, "[ready]");
         exit_qemu(QemuExitCode::Success);
     }
