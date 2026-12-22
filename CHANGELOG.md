@@ -51,3 +51,9 @@ Versionado: [SemVer](https://semver.org/lang/es/) — ver `project/RELEASE_POLIC
   interrumpido vive en SP_EL0) y el eret diferido exige salvar SPSR/ELR en el
   frame de excepción por hilo (ADR-0009). Smoke: dos hilos alternan por IRQ
   con aislamiento de address spaces mantenido (Boot en QEMU, no hardware).
+- Fase 6 (NBL-23, en revisión): primer proceso userspace — ring 3 (x86_64:
+  GDT+TSS con RSP0, gate `int 0x80` DPL=3 única, iretq) y EL0 (aarch64: SVC,
+  vector 0x400), con W^X en páginas user y retorno seguro del control.
+  Smoke: 3 round-trips proceso↔kernel en ambas arquitecturas (Boot en QEMU,
+  no hardware). Pila kernel por proceso y copyin/copyout con PAN/SMAP
+  quedan para la fase de procesos completa.
