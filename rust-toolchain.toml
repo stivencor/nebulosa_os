@@ -1,0 +1,15 @@
+# Toolchain fijado (ADR-0008, actualizado por el spike NBL-9 el 2026-12-17):
+# - El crate `x86_64` (bootloader_api/uart_16550) y Fase 4 (IDT/excepciones)
+#   requieren `feature(abi_x86_interrupt)` -> nightly.
+# - Host windows-gnu: evita depender del linker MSVC (no instalado).
+# Pin por fecha (no canal flotante) para builds reproducibles.
+[toolchain]
+channel = "nightly-2026-12-16"
+components = ["rustfmt", "clippy", "llvm-tools"]
+targets = [
+    "x86_64-unknown-none",
+    "aarch64-unknown-none",
+    "x86_64-unknown-uefi",
+    "aarch64-unknown-uefi",
+]
+profile = "minimal"

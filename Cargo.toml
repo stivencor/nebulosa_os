@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["kernel", "hal", "architectures/x86_64", "architectures/aarch64", "tools/boot"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"

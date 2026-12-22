@@ -11,3 +11,43 @@ Versionado: [SemVer](https://semver.org/lang/es/) — ver `project/RELEASE_POLIC
   por fases (0–18), estrategias de testing/seguridad/release, registro de riesgos
   y ADRs 0001–0008 (estado: propuesto).
 - Instrucciones de proyecto para agentes en `AGENTS.md`.
+- Fase 1 (inicio): workspace Cargo `no_std` (`kernel` + `hal`), `rust-toolchain.toml`
+  fijado a 1.100.1, CI de formato/clippy/check en ambos targets, guía `docs/development/BUILD.md`.
+- Fase 2: kernel arranca por UEFI en QEMU x86_64 (spikes `bootloader` crate y
+  Limine; ADR-0002 aceptado con Limine como vía única), tool `tools/boot` con
+  harness determinista (banner + exit code), firmware OVMF/Limine con checksums.
+- Fase 2 (NBL-4): `hal::boot::BootInfo` propio (memoria, framebuffer, HHDM)
+  con tests en host y glue Limine→BootInfo verificado en QEMU; variante
+  `boot-bootloader` eliminada según ADR-0002.
+- Fase 2 (NBL-7): boot AArch64 verificado en QEMU (`virt` + AAVMF + Limine
+  BOOTAA64.EFI), misma `hal::BootInfo`; consola de spike por semihosting y
+  salida determinista (la PL011 real requiere page tables propias, Fase 3+).
+- Fase 3 (NBL-13/12/11): frame allocator bitmap (19 tests host), init del
+  kernel ordenado `[boot]→[mem]→[ready]` con allocator sobre memoria real, y
+  smoke QEMU automático por arquitectura en CI.
+- Fase 4 (NBL-16, en curso): crate `architectures/x86_64` (serial/exit/IDT
+  con `abi_x86_interrupt`); handlers breakpoint/divide/page-fault/GPF;
+  smoke de breakpoint deliberado manejado y continúa.
+- Fase 4 (NBL-15, en curso): timer PIT ~100 Hz con PIC remapeado y IRQ0;
+  smoke de ticks en el boot x86_64. Requiere deshabilitar el local APIC que
+  el firmware UEFI deja con LVT LINT0 enmascarado (evidencia `qemu -d int`).
+- Fase 4 (NBL-17, en curso): crate `architectures/aarch64` (consola + vector
+  table EL1 propia); smoke BRK manejado con continuación en aarch64. Descubrimientos
+  documentados: SPSel=0 al entrar (vectores por fila SP0), SP_EL1 diminuto de
+  Limine (stack de excepción estático propio), FP/SIMD deshabilitado por el
+  firmware (CPACR_EL1) y PHDRs de 64K sin permisos mixtos en el loader AArch64.
+- Fase 5 (NBL-20/19, en curso): heap del kernel first-fit (29 tests host) y
+  paginación x86_64 verificada en QEMU (mapeo W^X de páginas nuevas vía CR3+HHDM).
+- Fase 5 (NBL-21, en curso): paginación AArch64 en investigación — walk de
+  tablas implementado, cadena persistente verificada, mapeo pendiente del
+  decode exacto del esquema de traducción de Limine (T1SZ=17, documentado).
+- Fase 6 (NBL-22/25/27, en curso): context switch por pila en x86_64, scheduler
+  preemptivo round-robin (PIT + hook, contador de ticks atómico) y address
+  spaces por proceso en ambas arquitecturas (CR3 en x86_64, TTBR0 en aarch64).
+- Fase 6 (NBL-28, en revisión): preemption aarch64 verde — timer virtual EL1 +
+  GICv3 (ICC_* system registers), hook de preemption y switch de contexto con
+  TTBR0 por hilo. Descubrimientos de plataforma: QEMU TCG fuerza M=EL1h en la
+  entrada de excepciones a EL1 (los stubs corren con SPSel=1; el SP
+  interrumpido vive en SP_EL0) y el eret diferido exige salvar SPSR/ELR en el
+  frame de excepción por hilo (ADR-0009). Smoke: dos hilos alternan por IRQ
+  con aislamiento de address spaces mantenido (Boot en QEMU, no hardware).
