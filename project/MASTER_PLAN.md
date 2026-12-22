@@ -1,6 +1,6 @@
 # Plan maestro — Nebulosa OS
 
-**Fecha:** 2026-12-17 · **Fase actual:** 0 (auditoría y planificación)
+**Fecha:** 2026-12-17 — **Fase actual:** 7 (Soporte x86_64 completo — épica NBL-29, sin iniciar; fases 2-6 cerradas, evidencia en Jira y CHANGELOG)
 **Orquestación:** OpenCode (ECC como metodología) · **PM:** Jira · **Código:** GitHub
 
 ## 1. Misión y alcance
@@ -90,3 +90,11 @@ Estrategia de ramas y puerta de release: `project/RELEASE_POLICY.md`. Ramas: `ma
 ## 10. Estado verificado
 
 Fase 0 (documentación y planificación) **completa en el repo** tras el commit inicial. Sin código de kernel: nivel de evidencia = **0 (solo documentación)**. Porcentaje de proyecto: no aplica hasta que exista backlog en Jira aprobado.
+
+## 11. Estado actual (addendum 2026-12-22)
+
+- **Fases cerradas (evidencia en Jira + PRs fusionados):** Fase 2 boot (NBL-2), Fase 3 núcleo mínimo (NBL-10), Fase 4 interrupciones (NBL-14), Fase 5 memoria (NBL-18), Fase 6 procesos y multitarea (NBL-24: hilos NBL-22, scheduler preemptivo NBL-25/26/28, address spaces NBL-27, primer proceso userspace NBL-23 — ring 3/EL0 con syscall mínima).
+- **Nivel de evidencia alcanzado: 4 — Boot en QEMU** en ambas arquitecturas (smoke suite verde en CI por PR). Hardware real: sin probar (niveles 5).
+- **Hallazgos de plataforma documentados en ADRs:** ADR-0002 (Limine), ADR-0008 (toolchain/QEMU/CI), ADR-0009 (frames de excepción AArch64 autónomos; QEMU TCG fuerza M=EL1h).
+- **Fase en curso:** Fase 7 — Soporte x86_64 completo (épica NBL-29): APIC como fuente de interrupciones, framebuffer GOP usable, consolidación de la suite smoke. Épica Fase 8 (NBL-30) creada como propuesta.
+- **Nota:** las secciones 3-9 de este documento son el snapshot de Fase 0 (2026-12-17); el estado vivo vive en Jira (fuente de verdad de tareas) y el CHANGELOG.
