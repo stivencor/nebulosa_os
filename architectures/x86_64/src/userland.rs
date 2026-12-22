@@ -1,0 +1,238 @@
+//! First userspace support (NBL-23): GDT with rings 0/3 + TSS (RSP0), the
+//! user-callable syscall gate (int 0x80, DPL=3) and the ring-3 entry via
+//! `iretq`.
+//!
+//! Spike scope (documented for the security review):
+//! - Single user process, entered with IF=0: no preemption of userspace yet
+//!   (RSP0 is a shared kernel stack; per-process kernel stacks land with the
+//!   process model).
+//! - No `swapgs`: no per-CPU GS usage in the kernel.
+//! - SMAP is cleared if the firmware enabled it: the dispatcher reads the
+//!   user buffer through its user VA directly (the real design uses
+//!   STAC/CLAC around user-memory access, or a copy via the phys map).
+//!
+//! The syscall contract for the smoke: `rax=1` → write (rdi = user VA of an
+//! u64 counter, rsi = len). After 3 round-trips the dispatcher rewrites the
+//! CPU-pushed return frame to land in the kernel (`x86_64_user_resume`),
+//! which proves kernel control is regained safely.
+
+use crate::serial;
+use core::arch::asm;
+use core::fmt::Write;
+use x86_64::instructions::segmentation::{Segment, CS, DS, ES, SS};
+use x86_64::instructions::tables::load_tss;
+use x86_64::registers::control::{Cr4, Cr4Flags};
+use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector};
+use x86_64::structures::tss::TaskStateSegment;
+use x86_64::VirtAddr;
+
+const KERNEL_STACK_SIZE: usize = 16 * 1024;
+
+#[repr(align(16))]
+struct AlignedStack<const N: usize>([u8; N]);
+
+/// Kernel stack for ring3 → ring0 entry: the CPU loads RSP from TSS.RSP0 on
+/// every privilege-level change through a gate.
+static mut RSP0_STACK: AlignedStack<KERNEL_STACK_SIZE> = AlignedStack([0; KERNEL_STACK_SIZE]);
+
+/// Kernel landing stack for the rewritten exit frame (`x86_64_user_resume`).
+static mut RESUME_STACK: AlignedStack<4096> = AlignedStack([0; 4096]);
+
+// Both must outlive every use: `GlobalDescriptorTable::load` takes &'static.
+static mut GDT: Option<GlobalDescriptorTable> = None;
+static mut TSS: Option<TaskStateSegment> = None;
+static mut KERNEL_CS: u64 = 0;
+static mut KERNEL_SS: u64 = 0;
+
+/// Selectors for entering ring 3 (both with RPL=3).
+pub struct UserSelectors {
+    pub code: SegmentSelector,
+    pub data: SegmentSelector,
+}
+
+extern "C" {
+    fn x86_64_syscall_entry();
+    fn x86_64_user_resume();
+}
+
+/// Builds and loads the GDT (kernel + user segments + TSS with RSP0), reloads
+/// the segment registers, and installs the int-0x80 syscall gate (the ONLY
+/// DPL=3 IDT entry — every other vector stays kernel-only).
+pub fn init() -> UserSelectors {
+    // SAFETY: single-core boot path; the statics below are exclusively
+    // initialized here and never reassigned. IRQs stay masked across the
+    // GDT/TSS/segment surgery: a timer IRQ in the middle would enter the IDT
+    // with half-reloaded segment state.
+    unsafe {
+        x86_64::instructions::interrupts::disable();
+        let rsp0_top =
+            VirtAddr::from_ptr(core::ptr::addr_of!(RSP0_STACK)) + KERNEL_STACK_SIZE as u64;
+        let mut tss = TaskStateSegment::new();
+        tss.privilege_stack_table[0] = rsp0_top;
+        TSS = Some(tss);
+        let tss_ref: &TaskStateSegment = (&*core::ptr::addr_of!(TSS)).as_ref().unwrap();
+
+        let mut gdt = GlobalDescriptorTable::new();
+        let kcode = gdt.append(Descriptor::kernel_code_segment());
+        let kdata = gdt.append(Descriptor::kernel_data_segment());
+        let ucode = gdt.append(Descriptor::user_code_segment());
+        let udata = gdt.append(Descriptor::user_data_segment());
+        let tss_sel = gdt.append(Descriptor::tss_segment(tss_ref));
+        GDT = Some(gdt);
+        let gdt_ref: &GlobalDescriptorTable = (&*core::ptr::addr_of!(GDT)).as_ref().unwrap();
+        gdt_ref.load();
+
+        // Reload the segment registers: after lgdt the previous (Limine)
+        // selectors point outside the new GDT limit.
+        CS::set_reg(kcode);
+        // The syscall gate was built at the first IDT.load() with Limine's
+        // CS; patch it to OUR kernel CS now (see patch_gate_cs doc).
+        crate::interrupts::patch_gate_cs(0x80, kcode);
+        DS::set_reg(kdata);
+        ES::set_reg(kdata);
+        SS::set_reg(kdata);
+        load_tss(tss_sel);
+
+        KERNEL_CS = kcode.0 as u64;
+        KERNEL_SS = kdata.0 as u64;
+
+        // SMAP would fault the dispatcher's read of the user buffer through
+        // its user VA. The real design uses STAC/CLAC around user-memory
+        // access; the spike clears the flag (logged as evidence).
+        let mut cr4 = Cr4::read();
+        if cr4.contains(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION) {
+            cr4.remove(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION);
+            Cr4::write(cr4);
+            serial::log("[user] SMAP cleared (spike; STAC/CLAC lands later)");
+        }
+
+        // RPL=3 on both user selectors (mandatory for iretq to ring 3).
+        let mut code = ucode;
+        let mut data = udata;
+        code.set_rpl(x86_64::PrivilegeLevel::Ring3);
+        data.set_rpl(x86_64::PrivilegeLevel::Ring3);
+        UserSelectors { code, data }
+    }
+}
+
+/// The address of the asm syscall stub, for the IDT gate (DPL=3).
+pub fn syscall_entry_addr() -> VirtAddr {
+    // SAFETY: reading the address of the asm stub; no call is made.
+    let f: unsafe extern "C" fn() = x86_64_syscall_entry;
+    VirtAddr::new(f as *const () as u64)
+}
+
+/// Enters the userspace process: iretq to ring 3 with the given code/stack.
+///
+/// # Safety
+/// `entry`/`stack` must be mapped in the ACTIVE address space (user pages,
+/// code executable, stack writable); the process never returns — the exit
+/// path resumes in `x86_64_user_resume`.
+pub unsafe fn enter_user(sel: &UserSelectors, entry: u64, stack: u64) -> ! {
+    // SAFETY: selectors are valid GDT entries with RPL=3; the pushed frame is
+    // the canonical ring-3 entry (SS, RSP, RFLAGS, CS, RIP).
+    unsafe {
+        asm!(
+            "mov rax, {ud}",
+            "push rax",
+            "mov rax, {ust}",
+            "push rax",
+            "mov rax, 2", // RFLAGS: IF=0 (IOPL=0: no port I/O from ring 3)
+            "push rax",
+            "mov rax, {uc}",
+            "push rax",
+            "mov rax, {rip}",
+            "push rax",
+            "iretq",
+            ud = in(reg) sel.data.0 as u64,
+            ust = in(reg) stack,
+            uc = in(reg) sel.code.0 as u64,
+            rip = in(reg) entry,
+            options(noreturn)
+        );
+    }
+}
+
+/// GP registers saved by the syscall stub (pushed in reverse, so the struct
+/// order matches ascending memory: rax at [rsp+0]).
+#[repr(C)]
+struct SyscallRegs {
+    rax: u64,
+    rdi: u64,
+    rsi: u64,
+    rdx: u64,
+    rcx: u64,
+    r8: u64,
+    r9: u64,
+    r10: u64,
+    r11: u64,
+}
+
+/// The syscall dispatcher: runs on the RSP0 kernel stack, ring 0, IF=0.
+extern "C" fn syscall_dispatch(regs: &SyscallRegs) {
+    match regs.rax {
+        1 => {
+            // write: the buffer is the user's counter page — read through the
+            // user VA (CR3 is the process; SMAP cleared, see init).
+            let n = unsafe { (regs.rdi as *const u64).read_volatile() };
+            let mut port = serial::serial();
+            let _ = writeln!(port, "[user] syscall write n={n}");
+            if n >= 3 {
+                // Smoke complete: rewrite the CPU-pushed return frame to land
+                // back in the kernel instead of returning to ring 3.
+                // SAFETY: the frame is [RIP, CS, RFLAGS, RSP, SS] right above
+                // the saved regs (see the stub); RSP0 stack is exclusively
+                // ours here.
+                unsafe {
+                    let frame = (regs as *const SyscallRegs).byte_add(72) as *mut u64;
+                    frame.write_volatile(x86_64_user_resume as *const () as u64);
+                    frame.add(1).write_volatile(KERNEL_CS);
+                    frame.add(2).write_volatile(0x2); // RFLAGS, IF=0
+                    let resume_top =
+                        VirtAddr::from_ptr(core::ptr::addr_of!(RESUME_STACK)) + 4096u64;
+                    frame.add(3).write_volatile(resume_top.as_u64());
+                    frame.add(4).write_volatile(KERNEL_SS);
+                }
+            }
+        }
+        other => {
+            let mut port = serial::serial();
+            let _ = writeln!(port, "[user] unknown syscall nr={other} (ignored)");
+        }
+    }
+}
+
+/// Kernel-side tail of the user smoke: reached only via the rewritten frame.
+extern "Rust" fn user_smoke_after() {
+    serial::log("[user] kernel regained control after userspace round-trips");
+    serial::log("[ready]");
+    crate::exit_qemu(crate::QemuExitCode::Success);
+}
+
+core::arch::global_asm!(
+    ".section .text.userland, \"ax\"",
+    // int 0x80 entry: the CPU switched to RSP0 and pushed SS,RSP,RFLAGS,CS,RIP.
+    // Save the GP registers the contract uses (plus clobbers), dispatch, drop
+    // the saves and iretq — the frame may have been rewritten by the dispatcher.
+    ".global x86_64_syscall_entry",
+    "x86_64_syscall_entry:",
+    "push r11",
+    "push r10",
+    "push r9",
+    "push r8",
+    "push rcx",
+    "push rdx",
+    "push rsi",
+    "push rdi",
+    "push rax",
+    "mov rdi, rsp",
+    "call {dispatch}",
+    "add rsp, 72",
+    "iretq",
+    // Kernel landing for the rewritten exit frame (RSP = RESUME_STACK top).
+    "x86_64_user_resume:",
+    "call {after}",
+    "hlt", // unreachable: user_smoke_after exits QEMU
+    dispatch = sym syscall_dispatch,
+    after = sym user_smoke_after,
+);

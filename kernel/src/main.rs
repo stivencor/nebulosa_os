@@ -748,6 +748,71 @@ fn kernel_main<W: Write>(port: &mut W) {
                 );
             }
         }
+
+        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The
+        // user program loops: increment its counter page, then int 0x80 with
+        // rax=1 (write) and rdi=counter VA. The dispatcher logs each write;
+        // after 3 round-trips it rewrites the return frame and the kernel
+        // regains control (userland::user_smoke_after prints [ready] and
+        // exits) — so this call never returns.
+        {
+            const USER_CODE_VA: u64 = 0x4000_0000;
+            const USER_DATA_VA: u64 = 0x4000_1000;
+            const USER_STACK_VA: u64 = 0x4000_2000;
+            // loop:                      @ +0
+            //   inc qword [DATA]         @ +0    (48 FF 04 25 disp32)
+            //   mov eax, 1               @ +8    (write nr)
+            //   mov rdi, DATA            @ +13
+            //   mov esi, 8               @ +23
+            //   int 0x80                 @ +28
+            //   jmp loop                 @ +30   (rel8 = -32 = 0xE0)
+            static USER_CODE: [u8; 32] = {
+                let d32 = (USER_DATA_VA as u32).to_le_bytes();
+                let d64 = USER_DATA_VA.to_le_bytes();
+                [
+                    0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2], d32[3], 0xB8, 0x01, 0x00, 0x00,
+                    0x00, 0x48, 0xBF, d64[0], d64[1], d64[2], d64[3], d64[4], d64[5], d64[6],
+                    d64[7], 0xBE, 0x08, 0x00, 0x00, 0x00, 0xCD, 0x80, 0xEB, 0xE0,
+                ]
+            };
+
+            let user = nebulosa_x86_64::userland::init();
+            let proc = match nebulosa_x86_64::paging::AddressSpace::from_active(
+                hhdm_offset,
+                &mut frames,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = writeln!(port, "[user] FAIL: from_active: {e:?}");
+                    nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                }
+            };
+            if let Err(e) =
+                proc.map_user_bytes(hhdm_offset, USER_CODE_VA, &USER_CODE, true, &mut frames)
+            {
+                let _ = writeln!(port, "[user] FAIL: map code: {e:?}");
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            if let Err(e) =
+                proc.map_user_bytes(hhdm_offset, USER_DATA_VA, &[0u8; 8], false, &mut frames)
+            {
+                let _ = writeln!(port, "[user] FAIL: map data: {e:?}");
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            if let Err(e) = proc.map_user_bytes(hhdm_offset, USER_STACK_VA, &[], false, &mut frames)
+            {
+                let _ = writeln!(port, "[user] FAIL: map stack: {e:?}");
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            let _ = writeln!(port, "[user] entering ring 3 at {USER_CODE_VA:#x}");
+            // SAFETY: the code/data/stack pages are mapped in the process
+            // space (switched below); the user never returns — the exit path
+            // resumes in userland's kernel tail.
+            unsafe {
+                proc.switch_to();
+                nebulosa_x86_64::userland::enter_user(&user, USER_CODE_VA, USER_STACK_VA + 0x1000);
+            }
+        }
     }
 }
 
@@ -769,11 +834,12 @@ mod arch {
         let mut port = serial();
         let _ = writeln!(port, "Nebulosa OS x86_64 boot OK (hal::BootInfo)");
         interrupts::init();
-        kernel_main(&mut port);
         // NBL-16 smoke: a deliberate int3 must be handled by the IDT and
-        // execution continues right past it.
+        // execution continues right past it. Runs BEFORE kernel_main so the
+        // NBL-23 user smoke can end the boot from inside its dispatcher.
         nebulosa_x86_64::trigger_breakpoint();
         let _ = writeln!(port, "[int] breakpoint smoke passed");
+        kernel_main(&mut port);
         let _ = writeln!(port, "[ready]");
         exit_qemu(QemuExitCode::Success);
     }

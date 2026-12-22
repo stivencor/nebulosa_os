@@ -7,6 +7,7 @@
 use crate::serial;
 use core::fmt::Write;
 use spin::Lazy;
+use x86_64::registers::segmentation::SegmentSelector;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 
 static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
@@ -18,6 +19,15 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
         .set_handler_fn(general_protection_fault_handler);
     // IRQ0 (remapped to vector 32): the PIT tick.
     idt[crate::timer::TIMER_VECTOR as u8].set_handler_fn(timer_handler);
+    // NBL-23: the ONLY user-callable gate — int 0x80 with DPL=3. Every other
+    // vector keeps DPL=0, so a ring-3 `int` on any other vector faults (#GP)
+    // instead of escalating privilege.
+    // SAFETY: the stub address is a valid code pointer (global_asm below).
+    unsafe {
+        idt[0x80]
+            .set_handler_addr(crate::userland::syscall_entry_addr())
+            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+    }
     idt
 });
 
@@ -29,6 +39,23 @@ extern "x86-interrupt" fn timer_handler(_stack_frame: InterruptStackFrame) {
 pub fn init() {
     IDT.load();
     serial::log("[int] IDT loaded");
+}
+
+/// NBL-23: rewrites the segment selector of a built IDT gate. The syscall
+/// gate (0x80) is registered inside the Lazy initializer, which runs at the
+/// FIRST `IDT.load()` — before the kernel's own GDT — so the gate captured
+/// Limine's kernel CS. After our GDT is loaded, the selector must be patched
+/// to our CS or the CPU rejects the gate with #GP(gate selector).
+pub fn patch_gate_cs(vector: u8, cs: SegmentSelector) {
+    // SAFETY: the IDT is a plain RAM table that stays put after load;
+    // rewriting only the selector field of one entry keeps the rest intact.
+    let entry = (&*IDT as *const InterruptDescriptorTable).cast::<u8>();
+    unsafe {
+        let slot = entry.add(vector as usize * 16).cast::<u64>() as *mut u64;
+        let lo = slot.read_volatile();
+        // Selector lives in bits [31:16]; type/DPL/P ([47:32]) must survive.
+        slot.write_volatile((lo & !0x0000_0000_FFFF_0000) | ((cs.0 as u64) << 16));
+    }
 }
 
 extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
