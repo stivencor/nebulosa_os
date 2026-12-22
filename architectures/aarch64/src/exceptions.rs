@@ -14,6 +14,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 /// ESR_EL1.EC for a BRK instruction (AArch64).
 const EC_BRK: u64 = 0x3C;
+/// ESR_EL1.EC for an SVC instruction from AArch64 (NBL-23 syscall path).
+const EC_SVC: u64 = 0x15;
 
 // Both are `static mut` so they land in .bss (writable): non-mut zeroed
 // statics go to .rodata and the stubs/handlers must write them.
@@ -70,6 +72,12 @@ extern "C" fn sync_handler(_frame: *mut Frame) {
         // Raw-pointer access avoids the shared-ref-to-mutable-static lint.
         unsafe { (*core::ptr::addr_of_mut!(SYNC_HANDLED)).fetch_add(1, Ordering::Relaxed) };
         console::log("[int] breakpoint (BRK) handled, ELR advanced\n");
+    } else if ec == EC_SVC {
+        // NBL-23: an SVC â€” from EL0 (first userspace process) or EL1. The
+        // stub's SP0 path already captured the interrupted SP correctly for
+        // both EL0t and EL1t (both live in SP_EL0).
+        // SAFETY: the frame pointer came from the stub (exception context).
+        unsafe { crate::userland::svc_dispatch(_frame as *const u64) };
     } else {
         console::log("[fatal] unhandled sync exception: EC=");
         let mut buf = [0u8; 32];
@@ -99,8 +107,15 @@ extern "C" fn irq_handler(_frame: *mut Frame) {
 /// FIQ + SError + lower-EL vectors all end here in the spike.
 #[no_mangle]
 extern "C" fn unhandled_vector(_frame: *mut Frame) {
-    console::log("[fatal] unexpected exception vector\n");
-    halt();
+    let mut buf = [0u8; 32];
+    console::log("[fatal] unexpected exception vector: EC=");
+    console::log(fmt_hex((read_esr_el1() >> 26) & 0x3F, &mut buf));
+    console::log(" ESR=");
+    console::log(fmt_hex(read_esr_el1(), &mut buf));
+    console::log(" ELR=");
+    console::log(fmt_hex(read_elr_el1(), &mut buf));
+    console::log("\n");
+    crate::exit(1);
 }
 
 fn fmt_hex(mut v: u64, buf: &mut [u8]) -> &str {
@@ -121,13 +136,6 @@ fn fmt_hex(mut v: u64, buf: &mut [u8]) -> &str {
     core::str::from_utf8(&buf[i..]).unwrap_or("?")
 }
 
-fn halt() -> ! {
-    loop {
-        // SAFETY: wfe is a harmless wait-for-event hint on aarch64.
-        unsafe { asm!("wfe", options(nostack)) };
-    }
-}
-
 core::arch::global_asm!(
     // 16 vectors * 128 bytes; the kernel runs at EL1 with SP_EL1, so the
     // live entries are offsets 0x200 (sync) and 0x280 (IRQ). Stubs switch to
@@ -146,7 +154,7 @@ core::arch::global_asm!(
     ".balign 128; b irq_stub",       // 0x280 cur EL SPx irq
     ".balign 128; b irq_stub",       // 0x300 cur EL SPx fiq
     ".balign 128; b unhandled_stub", // 0x380 cur EL SPx serr
-    ".balign 128; b unhandled_stub", // 0x400 lower EL A64 sync
+    ".balign 128; b sync_stub",      // 0x400 lower EL A64 sync (NBL-23: SVC from EL0)
     ".balign 128; b unhandled_stub", // 0x480 lower EL A64 irq
     ".balign 128; b unhandled_stub", // 0x500 lower EL A64 fiq
     ".balign 128; b unhandled_stub", // 0x580 lower EL A64 serr
@@ -155,10 +163,10 @@ core::arch::global_asm!(
     ".balign 128; b unhandled_stub", // 0x700 lower EL A32 fiq
     ".balign 128; b unhandled_stub", // 0x780 lower EL A32 serr
     "sync_stub:",
-    // shortcut: the SP restore below is SP0-only (kernel runs EL1t; BRK only
-    // fires on the boot path). A guest sync from an EL1h thread would restore
-    // the wrong bank - but guest syncs from threads are fatal in this spike
-    // (BRK from EL1h would loop: upgrade when EL0/EL1 exceptions land, NBL-23).
+    // SP0 path: correct for EL1t (kernel, BRK smoke) AND for EL0 SVC entries
+    // (NBL-23: the interrupted SP of an EL0t context also lives in SP_EL0).
+    // Only an EL1h sync (vector 0x200) would restore the wrong bank - guest
+    // syncs from EL1h threads are fatal in this spike, so it never returns.
     "mrs x16, tpidr_el1", // current thread's exception stack top
     "mrs x17, sp_el0",    // interrupted sp: kernel runs EL1t, so the
     // live sp is SP_EL0 (QEMU forces M=EL1h on

@@ -141,6 +141,61 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// NBL-23: maps one 4 KiB user page holding `bytes` (zero-padded),
+    /// accessible from EL0. W^X by `exec`: true → read-only + executable
+    /// (user code, AP=11, PXN=0); false → writable + eXecute-never (user
+    /// data/stack, AP=01, PXN=1). The frame is zeroed first so content
+    /// beyond `bytes` is deterministic.
+    pub fn map_user_page_el0(
+        &self,
+        hhdm: u64,
+        va: u64,
+        bytes: &[u8],
+        exec: bool,
+        alloc: &mut dyn PhysicalFrameAllocator,
+    ) -> Result<(), PagingError> {
+        let i0 = ((va >> 39) & 0x1FF) as usize;
+        let i1 = ((va >> 30) & 0x1FF) as usize;
+        let i2 = ((va >> 21) & 0x1FF) as usize;
+        let i3 = ((va >> 12) & 0x1FF) as usize;
+        // SAFETY: root and chained tables are frames we own, reached via the
+        // HHDM (RAM only); the data frame is zeroed and filled before any
+        // mapping exists.
+        unsafe {
+            let mut table = (hhdm + self.root_phys) as *mut u64;
+            for &idx in &[i0, i1, i2] {
+                let desc = table.add(idx).read_volatile();
+                let next = if desc & DESC_VALID != 0 {
+                    (hhdm + (desc & 0x0000_FFFF_FFFF_F000)) as *mut u64
+                } else {
+                    let t = alloc.alloc_frame().ok_or(PagingError::FrameExhausted)?;
+                    let t_va = (hhdm + t.0) as *mut u64;
+                    for i in 0..512u64 {
+                        t_va.add(i as usize).write_volatile(0);
+                    }
+                    table.add(idx).write_volatile(t.0 | 0b11);
+                    t_va
+                };
+                table = next;
+            }
+            let page = alloc.alloc_frame().ok_or(PagingError::FrameExhausted)?;
+            let p = (hhdm + page.0) as *mut u8;
+            core::ptr::write_bytes(p, 0, 4096);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len().min(4096));
+            // L3 leaves carry bit1=1 (NBL-27 finding). AP encoding: AP[2:1]
+            // = 01 (bit6) → RW EL1+EL0; = 11 (bits 53+6) → RO EL1+EL0.
+            let mut attrs = DESC_VALID | DESC_AF | DESC_SH_INNER | 0b10;
+            if exec {
+                attrs |= (1 << 53) | (1 << 6); // RO both, PXN clear: EL0 exec
+            } else {
+                attrs |= DESC_PXN | (1 << 6); // RW both, no exec anywhere
+            }
+            table.add(i3).write_volatile(page.0 | attrs);
+        }
+        barrier_after_table_write();
+        Ok(())
+    }
+
     /// Loads this address space (TTBR0_EL1 write + full EL1 TLB flush).
     ///
     /// # Safety

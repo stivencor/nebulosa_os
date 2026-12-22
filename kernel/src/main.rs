@@ -500,8 +500,64 @@ fn kernel_main<W: Write>(port: &mut W) {
                 "[sched] aarch64 preemption smoke passed: both threads counted ({ca}/{cb} loops), preempts {pa}, per-thread TTBR0 isolation OK"
             );
         }
+
+        // ---- [user] NBL-23 smoke (aarch64): first EL0 process. The user
+        // program loops: increment its counter page (x19 seeded by the
+        // kernel), then svc 0 with x8=1 (write) and x0=counter VA. The SVC
+        // dispatcher logs each write and after 3 round-trips rewrites the
+        // exception frame (SPSR=EL1t, ELR=resume, sp_saved=kernel SP) so the
+        // stub's eret lands back in the kernel — this call never returns.
+        {
+            const USER_CODE_VA: u64 = 0x4000_0000;
+            const USER_DATA_VA: u64 = 0x4000_1000;
+            const USER_STACK_VA: u64 = 0x4000_2000;
+
+            let user = match nebulosa_aarch64::paging::AddressSpace::new(hhdm_offset, &mut frames) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = writeln!(port, "[user] FAIL: new: {e:?}");
+                    nebulosa_aarch64::exit(1);
+                }
+            };
+            if let Err(e) = user.map_user_page_el0(
+                hhdm_offset,
+                USER_CODE_VA,
+                &nebulosa_aarch64::userland::USER_CODE,
+                true,
+                &mut frames,
+            ) {
+                let _ = writeln!(port, "[user] FAIL: map code: {e:?}");
+                nebulosa_aarch64::exit(1);
+            }
+            if let Err(e) =
+                user.map_user_page_el0(hhdm_offset, USER_DATA_VA, &[0u8; 8], false, &mut frames)
+            {
+                let _ = writeln!(port, "[user] FAIL: map data: {e:?}");
+                nebulosa_aarch64::exit(1);
+            }
+            if let Err(e) =
+                user.map_user_page_el0(hhdm_offset, USER_STACK_VA, &[], false, &mut frames)
+            {
+                let _ = writeln!(port, "[user] FAIL: map stack: {e:?}");
+                nebulosa_aarch64::exit(1);
+            }
+            let _ = writeln!(port, "[user] entering EL0 at {USER_CODE_VA:#x}");
+            // SAFETY: the code/data/stack pages are mapped EL0-accessible in
+            // the process space (active below); the user never returns — the
+            // exit path resumes in userland's kernel tail.
+            unsafe {
+                user.switch_to();
+                let ksp: u64;
+                core::arch::asm!("mov {}, sp", out(reg) ksp, options(nostack));
+                nebulosa_aarch64::userland::enter_el0(
+                    USER_CODE_VA,
+                    USER_STACK_VA + 0x1000,
+                    USER_DATA_VA,
+                    ksp,
+                );
+            }
+        }
     }
-    let _ = (&hhdm_offset, &mut frames);
 
     // ---- [x86_64] timer + scheduler + address-space smokes (NBL-15/25/27).
     #[cfg(target_arch = "x86_64")]
