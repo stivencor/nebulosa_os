@@ -86,6 +86,34 @@ fn map_at(
     }
 }
 
+/// NBL-31: maps a fixed physical 4 KiB MMIO page at `va` (kernel half) with
+/// PRESENT|WRITABLE|NO_CACHE|NO_EXECUTE — device MMIO must not be cached and
+/// must never be executed. Intermediate tables come from `alloc`; mapping the
+/// active (boot) tables requires no CR3 switch.
+pub fn map_kernel_mmio(
+    hhdm: u64,
+    va: u64,
+    phys: u64,
+    alloc: &mut dyn PhysicalFrameAllocator,
+) -> Result<(), PagingError> {
+    // SAFETY: adopt_tables gives a mapper over the active boot tables; the
+    // target VA is a kernel-half slot untouched by Limine's mappings.
+    let mut mapper = unsafe { adopt_tables(hhdm) };
+    let mut src = FrameSource(alloc);
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+    let frame = PhysFrame::from_start_address(x86_64::PhysAddr::new(phys))
+        .map_err(|_| PagingError::MapFailed)?;
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::NO_EXECUTE;
+    // SAFETY: the MMIO page is a fixed device region; the VA has no prior
+    // mapping in this slot.
+    let flush = unsafe { mapper.map_to(page, frame, flags, &mut src) };
+    flush.map_err(|_| PagingError::MapFailed)?.flush();
+    Ok(())
+}
+
 /// Unmaps the smoke page and returns the frame to the allocator.
 fn unmap_at(
     mapper: &mut OffsetPageTable<'static>,

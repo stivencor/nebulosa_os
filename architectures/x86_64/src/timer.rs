@@ -4,6 +4,7 @@
 
 use crate::serial;
 use core::sync::atomic::{AtomicU64, Ordering};
+use hal::frame::PhysicalFrameAllocator;
 use x86_64::instructions::port::Port;
 
 const PIC1_CMD: u16 = 0x20;
@@ -51,11 +52,16 @@ pub fn clear_hook() {
 /// Extern "x86-interrupt" handler registered by `interrupts::init` —
 /// not public; the IDT wiring lives beside the IDT.
 pub(super) fn timer_handler() {
-    // SAFETY: IRQ0 EOI to the master PIC command port; single-core hook read
-    // (registered once during init, runs with preemption disabled).
+    // SAFETY: single-core hook read (registered once during init, runs with
+    // preemption disabled). The EOI goes to the ACTIVE source: the LAPIC
+    // timer (NBL-31) once calibrated, the legacy PIC during calibration.
     unsafe {
-        let mut eoi = Port::new(PIC1_CMD);
-        eoi.write(PIC_EOI);
+        if super::apic::source_is_lapic() {
+            super::apic::eoi();
+        } else {
+            let mut eoi = Port::new(PIC1_CMD);
+            eoi.write(PIC_EOI);
+        }
         TICKS.fetch_add(1, Ordering::Relaxed);
         let hook = core::ptr::addr_of!(TIMER_HOOK).read_volatile();
         if let Some(h) = hook {
@@ -104,33 +110,75 @@ fn write_mask(pic_data: u16, irq: u8, masked: bool) {
     }
 }
 
-/// Configures the PIT (~100 Hz), unmasks IRQ0 and enables interrupts.
-/// The timer handler must already be in the IDT.
-pub fn init() {
-    // SAFETY: single-threaded boot, IDT loaded (vector 32 registered),
-    // interrupts still disabled until the explicit enable below.
+/// Latches and reads the PIT channel 0 down-counter (16-bit).
+fn pit_read_count() -> u16 {
+    // SAFETY: latch command + 2-byte readback on channel 0.
     unsafe {
-        // The UEFI firmware enables the local APIC with LVT LINT0 masked, so
-        // PIC interrupts never reach the CPU (verified with `qemu -d int`:
-        // zero v=20 deliveries inside the kernel). Disable the APIC to run
-        // in legacy PIC mode. MSR 0x1B = IA32_APIC_BASE, bit 11 = global enable.
-        core::arch::asm!(
-            "rdmsr",
-            "and eax, {mask}", // clear bit 11 (APIC global enable)
-            "wrmsr",
-            mask = const 0xFFFF_F7FFu32,
-            in("ecx") 0x1Bu32,
-            out("eax") _,
-            out("edx") _,
-            options(nostack)
-        );
+        let mut cmd: Port<u8> = Port::new(PIT_CMD);
+        let mut ch0: Port<u8> = Port::new(PIT_CH0_DATA);
+        cmd.write(0x00); // latch channel 0
+        let lo = ch0.read();
+        let hi = ch0.read();
+        u16::from_le_bytes([lo, hi])
+    }
+}
+
+/// Configures the tick source (NBL-31): the LAPIC timer, calibrated by
+/// polling the PIT down-counter (16 wraps = ~160 ms, IRQs disabled the whole
+/// time — the LAPIC, once enabled, blocks PIC delivery because LINT0 stays
+/// masked). If the LAPIC is unavailable the legacy PIT path stays.
+pub fn init(hhdm: u64, alloc: &mut dyn PhysicalFrameAllocator) {
+    // SAFETY: single-threaded boot, IDT loaded (vector 32 registered),
+    // interrupts still disabled (IRQs only enabled AFTER the source switch).
+    unsafe {
+        let lapic = crate::apic::init(hhdm, alloc);
         remap_pic();
         let mut cmd: Port<u8> = Port::new(PIT_CMD);
         let mut ch0: Port<u8> = Port::new(PIT_CH0_DATA);
-        // Channel 0, lobyte/hibyte, mode 3 (square wave).
+        // Channel 0, lobyte/hibyte, mode 3 (square wave) at ~100 Hz: the
+        // calibration clock (polled via pit_read_count, no IRQ involved).
         cmd.write(0x36);
         ch0.write((PIT_DIVISOR & 0xFF) as u8);
         ch0.write((PIT_DIVISOR >> 8) as u8);
+        if lapic {
+            // Calibrate: LAPIC counter vs 16 PIT wraps (~160 ms), polling
+            // with IRQs disabled.
+            crate::apic::timer_calibrate_start();
+            let mut wraps: u64 = 0;
+            let mut last = pit_read_count();
+            let mut spins: u64 = 0;
+            while wraps < 16 {
+                let c = pit_read_count();
+                if c > last {
+                    // down-counter wrapped: one ~10 ms window elapsed
+                    wraps += 1;
+                }
+                last = c;
+                spins += 1;
+                if spins > 800_000_000 {
+                    serial::log("[timer] FAIL: PIT wrap polling timed out");
+                    crate::exit_qemu(crate::QemuExitCode::Failed);
+                }
+            }
+            let icr = crate::apic::timer_calibrate_finish(wraps);
+            // Source switch: mask the whole 8259 (master + slave) — the PIT
+            // loses its delivery path — and unmask the LAPIC timer.
+            write_mask(PIC1_DATA, 0, true);
+            write_mask(PIC1_DATA, 2, true);
+            let mut pic2_data: Port<u8> = Port::new(PIC2_DATA);
+            pic2_data.write(0xFF);
+            crate::apic::timer_start(icr);
+            x86_64::instructions::interrupts::enable();
+            let mut port = serial::serial();
+            let _ = core::fmt::Write::write_fmt(
+                &mut port,
+                core::format_args!(
+                    "[timer] LAPIC timer at ~100 Hz (icr={icr:#x}, source=lapic, PIC masked)\n"
+                ),
+            );
+            return;
+        }
+        // Legacy fallback: PIT IRQ0 through the PIC.
         write_mask(PIC1_DATA, 0, false); // unmask IRQ0
         x86_64::instructions::interrupts::enable();
     }

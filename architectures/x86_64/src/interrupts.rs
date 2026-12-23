@@ -28,8 +28,15 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
             .set_handler_addr(crate::userland::syscall_entry_addr())
             .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
     }
+    // NBL-31: the LAPIC spurious vector (0xFF, set in SPIV) must be caught —
+    // a spurious interrupt requires NO EOI and no action.
+    idt[255].set_handler_fn(spurious_handler);
     idt
 });
+
+extern "x86-interrupt" fn spurious_handler(_f: InterruptStackFrame) {
+    // Spurious LAPIC interrupt: acknowledged by the CPU itself, no EOI.
+}
 
 extern "x86-interrupt" fn timer_handler(_stack_frame: InterruptStackFrame) {
     super::timer::timer_handler();

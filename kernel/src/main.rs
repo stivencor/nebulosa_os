@@ -563,7 +563,7 @@ fn kernel_main<W: Write>(port: &mut W) {
     #[cfg(target_arch = "x86_64")]
     {
         // NBL-15 smoke: IRQ0 ticks at ~100 Hz.
-        nebulosa_x86_64::timer::init();
+        nebulosa_x86_64::timer::init(hhdm_offset, &mut frames);
         let ticks = nebulosa_x86_64::timer::wait_ticks(5);
         let _ = writeln!(port, "[timer] {} ticks elapsed (~{} ms)", ticks, ticks * 10);
 
