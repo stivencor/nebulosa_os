@@ -57,3 +57,5 @@ Versionado: [SemVer](https://semver.org/lang/es/) — ver `project/RELEASE_POLIC
   Smoke: 3 round-trips proceso↔kernel en ambas arquitecturas (Boot en QEMU,
   no hardware). Pila kernel por proceso y copyin/copyout con PAN/SMAP
   quedan para la fase de procesos completa.
+- Fase 7 (NBL-31, fusionada): Local APIC como fuente de interrupciones x86_64 (MMIO mapeado NO_CACHE, SPIV, EOI por registro) y timer LAPIC periodico calibrado por polling del PIT; 8259 completamente enmascarado. Hallazgo: con el LAPIC habilitado el PIC deja de entregar (LINT0 masked) - la calibracion no puede usar IRQs del PIT.
+- Fase 7 (NBL-32, fusionada): framebuffer GOP - superficie de dibujo desde el kernel (clear/pixel/rect, orden de canales Rgb/Bgr) con set minimo de glifos 8x8; smoke verificado por readback del propio framebuffer.
