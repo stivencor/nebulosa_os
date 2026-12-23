@@ -24,11 +24,25 @@ pub fn semihosting_call(op: u64, arg: u64) -> u64 {
     }
 }
 
-pub fn log(msg: &str) {
-    let mut buf = [0u8; 512];
-    let n = msg.len().min(buf.len() - 1);
-    buf[..n].copy_from_slice(&msg.as_bytes()[..n]);
+/// Console output: the PL011 once `uart::init` succeeded, semihosting
+/// before that (or if the mapping failed). The deterministic exit stays on
+/// semihosting either way.
+pub fn write_bytes(bytes: &[u8]) {
+    if crate::uart::ready() {
+        for b in bytes {
+            crate::uart::write_byte(*b);
+        }
+        return;
+    }
+    // Semihosting SYS_WRITE0 needs a NUL-terminated buffer.
+    let mut buf = [0u8; 513];
+    let n = bytes.len().min(buf.len() - 1);
+    buf[..n].copy_from_slice(&bytes[..n]);
     semihosting_call(SYS_WRITE0, core::ptr::from_ref(&buf).cast::<u8>() as u64);
+}
+
+pub fn log(msg: &str) {
+    write_bytes(msg.as_bytes());
 }
 
 pub struct Console {
@@ -53,10 +67,7 @@ impl Console {
     fn flush(&mut self) {
         if self.len > 0 {
             self.buf[self.len] = 0;
-            semihosting_call(
-                SYS_WRITE0,
-                core::ptr::from_ref(&self.buf).cast::<u8>() as u64,
-            );
+            write_bytes(&self.buf[..self.len]);
             self.len = 0;
         }
     }

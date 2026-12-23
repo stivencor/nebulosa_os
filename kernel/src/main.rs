@@ -982,6 +982,10 @@ mod arch {
 
     #[no_mangle]
     pub extern "C" fn _start() -> ! {
+        // NBL-33: the console moves to the real PL011 (MMIO) as early as
+        // possible; before that, console output falls back to semihosting.
+        let hhdm_early = super::HHDM_REQ.response().map(|r| r.offset).unwrap_or(0);
+        nebulosa_aarch64::uart::init(hhdm_early);
         let mut port = Console::new();
         let _ = writeln!(port, "Nebulosa OS aarch64 boot OK (hal::BootInfo)");
         let entry_sp: u64;

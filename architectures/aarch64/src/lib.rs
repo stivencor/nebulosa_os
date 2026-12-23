@@ -11,6 +11,7 @@ pub mod context;
 pub mod exceptions;
 pub mod paging;
 pub mod timer;
+pub mod uart;
 pub mod userland;
 
 /// Deterministic shutdown via semihosting SYS_EXIT (handled by QEMU).
