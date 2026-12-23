@@ -12,6 +12,7 @@
 
 pub mod apic;
 pub mod context;
+pub mod framebuffer;
 pub mod interrupts;
 pub mod paging;
 pub mod serial;
