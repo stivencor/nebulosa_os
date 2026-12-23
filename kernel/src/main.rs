@@ -501,6 +501,52 @@ fn kernel_main<W: Write>(port: &mut W) {
             );
         }
 
+        // ---- [fb] NBL-34 smoke (aarch64): ramfb drawing + readback. Runs
+        // before the user smoke (which ends the boot).
+        {
+            let fb = framebuffer
+                .map(|i| nebulosa_aarch64::framebuffer::Framebuffer::from_boot(i, hhdm_offset));
+            match fb {
+                Some(Some(f)) => {
+                    let bg = f.rgb(16, 24, 48);
+                    let fg = f.rgb(240, 240, 240);
+                    let acc = f.rgb(80, 160, 255);
+                    f.clear(bg);
+                    f.rect(16, 16, f.width() - 32, f.height() - 32, acc);
+                    f.text("NEBULOSA OS AARCH64", 32, 32, fg);
+                    // Readback verification: background at the corner, accent
+                    // inside the rect, and the first glyph's stem ('N' row 0
+                    // = 0x42 → pixel (x+1, y+0) is foreground).
+                    let ok = f.read_pixel(0, 0) == bg
+                        && f.read_pixel(20, 20) == acc
+                        && f.read_pixel(33, 32) == fg;
+                    if !ok {
+                        let _ = writeln!(
+                            port,
+                            "[fb] FAIL: readback corner={:#x} rect={:#x} glyph={:#x}",
+                            f.read_pixel(0, 0),
+                            f.read_pixel(20, 20),
+                            f.read_pixel(33, 32)
+                        );
+                        nebulosa_aarch64::exit(1);
+                    }
+                    let _ = writeln!(
+                        port,
+                        "[fb] framebuffer smoke passed: {}x{} bpp={} verified by readback",
+                        f.width(),
+                        f.height(),
+                        32
+                    );
+                }
+                Some(None) => {
+                    let _ = writeln!(port, "[fb] framebuffer bpp != 32 (skipping)");
+                }
+                None => {
+                    let _ = writeln!(port, "[fb] no framebuffer (skipping, honest)");
+                }
+            }
+        }
+
         // ---- [user] NBL-23 smoke (aarch64): first EL0 process. The user
         // program loops: increment its counter page (x19 seeded by the
         // kernel), then svc 0 with x8=1 (write) and x0=counter VA. The SVC
