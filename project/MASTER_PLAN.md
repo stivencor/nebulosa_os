@@ -1,6 +1,6 @@
 # Plan maestro — Nebulosa OS
 
-**Fecha:** 2026-12-17 — **Fase actual:** 7 (Soporte x86_64 completo — épica NBL-29, sin iniciar; fases 2-6 cerradas, evidencia en Jira y CHANGELOG)
+**Fecha:** 2026-12-17 — **Fase actual:** 8 (Soporte AArch64 completo — épica NBL-30, sin iniciar; fases 2-7 cerradas, evidencia en Jira y CHANGELOG)
 **Orquestación:** OpenCode (ECC como metodología) · **PM:** Jira · **Código:** GitHub
 
 ## 1. Misión y alcance
