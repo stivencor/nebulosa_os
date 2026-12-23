@@ -9,6 +9,7 @@
 pub mod console;
 pub mod context;
 pub mod exceptions;
+pub mod framebuffer;
 pub mod paging;
 pub mod timer;
 pub mod uart;

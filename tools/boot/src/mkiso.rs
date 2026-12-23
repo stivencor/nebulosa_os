@@ -204,6 +204,10 @@ fn main() {
         let mut cmd = Command::new(&qemu);
         cmd.arg("-M")
             .arg("virt,gic-version=3")
+            // NBL-34: a ramfb display device so Limine can initialize a
+            // framebuffer on virt (no display device otherwise).
+            .arg("-device")
+            .arg("ramfb")
             .arg("-cpu")
             .arg("cortex-a57")
             .arg("-m")
