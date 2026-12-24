@@ -73,6 +73,12 @@ pub struct Decoder {
     extended: bool,
 }
 
+/// Event source trait (NBL-37): the kernel polls decoded events without
+/// knowing the underlying driver (PS/2 on x86_64, nothing on virt/aarch64).
+pub trait KeyEventSource {
+    fn read_event(&mut self) -> Option<KeyEvent>;
+}
+
 const LSHIFT_MAKE: u8 = 0x2A;
 const RSHIFT_MAKE: u8 = 0x36;
 const LSHIFT_BREAK: u8 = 0xAA;

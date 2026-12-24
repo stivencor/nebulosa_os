@@ -5,6 +5,7 @@
 //! trap handled by QEMU, independent of page tables.
 
 use core::fmt::Write;
+use nebulosa_hal::console::ConsoleOut;
 
 const SYS_WRITE0: u64 = 0x04;
 
@@ -86,5 +87,16 @@ impl Write for Console {
             }
         }
         Ok(())
+    }
+}
+
+/// NBL-37: HAL console trait over the PL011 driver.
+pub struct Pl011Console;
+
+impl ConsoleOut for Pl011Console {
+    fn write_str(&mut self, s: &str) {
+        for b in s.bytes() {
+            crate::uart::write_byte(b);
+        }
     }
 }

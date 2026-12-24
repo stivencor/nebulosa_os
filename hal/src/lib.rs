@@ -8,6 +8,8 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod boot;
+pub mod console;
 pub mod frame;
 pub mod heap;
 pub mod input;
+pub mod time;

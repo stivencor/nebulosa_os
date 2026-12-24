@@ -23,6 +23,15 @@ use crate::console;
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+/// NBL-37: HAL tick-source trait over the GICv3 virtual timer counter.
+pub struct TickHandle;
+
+impl nebulosa_hal::time::TickSource for TickHandle {
+    fn ticks(&self) -> u64 {
+        TICKS.load(Ordering::Relaxed)
+    }
+}
+
 /// MMIO window mapped over the GIC: GICD at +0x0000, GICR (CPU0) at
 /// +0xA0000 — one 2 MiB block covers both (QEMU virt, gic-version=3).
 const GIC_VA: u64 = 0xFFFF_FFFF_9400_0000;
