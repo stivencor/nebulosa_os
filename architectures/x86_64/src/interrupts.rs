@@ -17,8 +17,10 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     idt.page_fault.set_handler_fn(page_fault_handler);
     idt.general_protection_fault
         .set_handler_fn(general_protection_fault_handler);
-    // IRQ0 (remapped to vector 32): the PIT tick.
+    // IRQ0 (remapped to vector 32): the PIT tick / LAPIC timer.
     idt[crate::timer::TIMER_VECTOR as u8].set_handler_fn(timer_handler);
+    // IRQ1 (routed by the IO-APIC, NBL-36): the PS/2 keyboard.
+    idt[33].set_handler_fn(keyboard_handler);
     // NBL-23: the ONLY user-callable gate — int 0x80 with DPL=3. Every other
     // vector keeps DPL=0, so a ring-3 `int` on any other vector faults (#GP)
     // instead of escalating privilege.
@@ -40,6 +42,10 @@ extern "x86-interrupt" fn spurious_handler(_f: InterruptStackFrame) {
 
 extern "x86-interrupt" fn timer_handler(_stack_frame: InterruptStackFrame) {
     super::timer::timer_handler();
+}
+
+extern "x86-interrupt" fn keyboard_handler(_stack_frame: InterruptStackFrame) {
+    crate::keyboard::irq_handler();
 }
 
 /// Loads the IDT. Call once during arch init.
