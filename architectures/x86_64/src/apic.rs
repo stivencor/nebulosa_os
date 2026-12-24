@@ -17,6 +17,13 @@ const LAPIC_MMIO_VA: u64 = 0xFFFF_FFFF_9100_0000; // kernel-half window
 const IA32_APIC_BASE: u32 = 0x1B;
 const LAPIC_DEFAULT_PHYS: u64 = 0xFEE0_0000;
 
+const IO_APIC_MMIO_VA: u64 = 0xFFFF_FFFF_9200_0000;
+const IO_APIC_PHYS: u64 = 0xFEC0_0000;
+const IOREGSEL: u64 = 0x00;
+const IOWIN: u64 = 0x10;
+
+static mut IO_APIC_VA: u64 = 0;
+
 // Register offsets from the LAPIC base.
 const REG_EOI: u64 = 0x0B0;
 const REG_SPIV: u64 = 0x0F0;
@@ -60,6 +67,40 @@ fn wr32(offset: u64, v: u32) {
 /// vector.
 pub fn eoi() {
     wr32(REG_EOI, 0);
+}
+
+/// Maps the IO-APIC window (fixed MMIO at 0xFEC00000) alongside the LAPIC.
+pub fn io_apic_map(hhdm: u64, alloc: &mut dyn PhysicalFrameAllocator) -> bool {
+    if let Err(e) = paging::map_kernel_mmio(hhdm, IO_APIC_MMIO_VA, IO_APIC_PHYS, alloc) {
+        let mut port = serial::serial();
+        let _ = core::fmt::Write::write_fmt(
+            &mut port,
+            core::format_args!("[apic] FAIL: IO-APIC map: {e:?}\n"),
+        );
+        return false;
+    }
+    // SAFETY: static mut, set once during boot init.
+    unsafe {
+        core::ptr::addr_of_mut!(IO_APIC_VA).write_volatile(IO_APIC_MMIO_VA);
+    }
+    true
+}
+
+/// Routes a legacy GSI to a vector through the IO-APIC: fixed delivery, edge
+/// trigger, unmasked, destination = physical APIC ID 0 (single core).
+pub fn io_apic_route(gsi: u8, vector: u8) {
+    // SAFETY: the window was mapped by io_apic_map; register writes follow
+    // the IOREGSEL/IOWIN indexed access protocol.
+    unsafe {
+        let va = core::ptr::addr_of!(IO_APIC_VA).read_volatile();
+        let sel = (va + IOREGSEL) as *mut u32;
+        let win = (va + IOWIN) as *mut u32;
+        let lo = 0x10 + 2 * gsi as u64;
+        sel.write_volatile(lo as u32);
+        win.write_volatile(vector as u32); // fixed delivery, edge, unmasked
+        sel.write_volatile((lo + 1) as u32);
+        win.write_volatile(0); // physical destination: APIC ID 0
+    }
 }
 
 /// Detects the LAPIC (CPUID leaf 1 EDX bit 9), maps its MMIO window and
@@ -122,6 +163,10 @@ pub fn init(hhdm: u64, alloc: &mut dyn PhysicalFrameAllocator) -> bool {
     // Enable: SPIV = spurious vector 0xFF | enable bit. LVT timer stays
     // masked until the calibration completes.
     wr32(REG_SPIV, 0xFF | SPIV_ENABLE);
+
+    // IO-APIC window: legacy GSIs (keyboard IRQ1, ...) route through it now
+    // that the LAPIC is enabled (LINT0 masked blocks direct PIC delivery).
+    io_apic_map(hhdm, alloc);
 
     let mut port = serial::serial();
     let _ = core::fmt::Write::write_fmt(

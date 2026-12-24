@@ -897,6 +897,45 @@ fn kernel_main<W: Write>(port: &mut W) {
             }
         }
 
+        // ---- [kbd] NBL-36 smoke (x86_64): PS/2 keyboard — synthetic
+        // scancodes decoded through the hal decoder (host-tested) and
+        // buffered via the same path the IRQ1 handler uses.
+        {
+            nebulosa_x86_64::keyboard::init();
+            nebulosa_x86_64::disable(); // decoder state shared with IRQ1
+            let fed = nebulosa_x86_64::keyboard::feed_synthetic(&[
+                0x39, 0xB9, // space make/break
+                0x1E, 0x9E, // A make/break
+            ]);
+            let mut text = [0u8; 8];
+            let mut chars = 0;
+            let mut releases = 0;
+            while let Some(ev) = nebulosa_x86_64::keyboard::read_event() {
+                match ev.kind {
+                    nebulosa_hal::input::KeyEventKind::Press => {
+                        if let Some(a) = ev.ascii {
+                            text[chars] = a;
+                            chars += 1;
+                        }
+                    }
+                    nebulosa_hal::input::KeyEventKind::Release => releases += 1,
+                }
+            }
+            nebulosa_x86_64::enable();
+            if fed != 4 || chars != 2 || &text[..2] != b" a" || releases != 2 {
+                let _ = writeln!(
+                    port,
+                    "[kbd] FAIL: fed={fed} chars={chars} {:?} releases={releases}",
+                    &text[..chars]
+                );
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            let _ = writeln!(
+                port,
+                "[kbd] keyboard smoke passed: ' a' decoded (fed={fed}, releases={releases}), IRQ1 routed via IO-APIC"
+            );
+        }
+
         // ---- [user] NBL-23 smoke (x86_64): first userspace process. The
         // user program loops: increment its counter page, then int 0x80 with
         // rax=1 (write) and rdi=counter VA. The dispatcher logs each write;

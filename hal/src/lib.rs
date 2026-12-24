@@ -10,3 +10,4 @@
 pub mod boot;
 pub mod frame;
 pub mod heap;
+pub mod input;
