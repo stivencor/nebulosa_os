@@ -198,3 +198,12 @@ pub fn wait_ticks(n: u64) -> u64 {
     }
     ticks()
 }
+
+/// NBL-37: HAL tick-source trait over the PIT/LAPIC tick counter.
+pub struct TickHandle;
+
+impl hal::time::TickSource for TickHandle {
+    fn ticks(&self) -> u64 {
+        ticks()
+    }
+}

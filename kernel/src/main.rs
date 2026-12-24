@@ -60,6 +60,24 @@ fn map_region_type(t: u64) -> MemoryRegionType {
     }
 }
 
+/// NBL-37: the kernel consuming the HAL traits arch-agnostically — a single
+/// generic function exercised by both architectures.
+fn trait_smoke(
+    c: &mut dyn nebulosa_hal::console::ConsoleOut,
+    t: &dyn nebulosa_hal::time::TickSource,
+    k: &mut dyn nebulosa_hal::input::KeyEventSource,
+) -> u64 {
+    let t0 = t.ticks();
+    let mut w = nebulosa_hal::console::ConsoleWriter(c);
+    let _ = writeln!(
+        w,
+        "[traits] hal traits smoke: console+ticks via &dyn (t0={t0})"
+    );
+    // No real key events in the automated boot: the source reports None.
+    let _ = k.read_event();
+    t.ticks() - t0
+}
+
 /// Shared boot glue: build the `hal::BootInfo`, then run the ordered init
 /// sequence (memory map â†’ frame allocator â†’ smoke) â€” NBL-12.
 fn kernel_main<W: Write>(port: &mut W) {
@@ -547,7 +565,27 @@ fn kernel_main<W: Write>(port: &mut W) {
             }
         }
 
-        // ---- [user] NBL-23 smoke (aarch64): first EL0 process. The user
+        // ---- [traits] NBL-37: HAL traits consumed arch-agnostically.
+        {
+            // virt has no PS/2 keyboard: an honest empty source still
+            // exercises the same trait the x86_64 side uses.
+            struct NoKeyboard;
+            impl nebulosa_hal::input::KeyEventSource for NoKeyboard {
+                fn read_event(&mut self) -> Option<nebulosa_hal::input::KeyEvent> {
+                    None
+                }
+            }
+            let mut console = nebulosa_aarch64::console::Pl011Console;
+            let ticks = nebulosa_aarch64::timer::TickHandle;
+            let mut kbd = NoKeyboard;
+            let elapsed = trait_smoke(&mut console, &ticks, &mut kbd);
+            let _ = writeln!(
+                port,
+                "[traits] aarch64 trait smoke passed: {elapsed} ticks elapsed via &dyn"
+            );
+        }
+
+        // ---- [user] NBL-23 smoke (aarch64): first EL0 process. The user        // ---- [user] NBL-23 smoke (aarch64): first EL0 process. The user
         // program loops: increment its counter page (x19 seeded by the
         // kernel), then svc 0 with x8=1 (write) and x0=counter VA. The SVC
         // dispatcher logs each write and after 3 round-trips rewrites the
@@ -936,7 +974,19 @@ fn kernel_main<W: Write>(port: &mut W) {
             );
         }
 
-        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The
+        // ---- [traits] NBL-37: HAL traits consumed arch-agnostically.
+        {
+            let mut console = nebulosa_x86_64::serial::SerialConsole;
+            let ticks = nebulosa_x86_64::timer::TickHandle;
+            let mut kbd = nebulosa_x86_64::keyboard::KeyboardHandle;
+            let elapsed = trait_smoke(&mut console, &ticks, &mut kbd);
+            let _ = writeln!(
+                port,
+                "[traits] x86_64 trait smoke passed: {elapsed} ticks elapsed via &dyn"
+            );
+        }
+
+        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The
         // user program loops: increment its counter page, then int 0x80 with
         // rax=1 (write) and rdi=counter VA. The dispatcher logs each write;
         // after 3 round-trips it rewrites the return frame and the kernel

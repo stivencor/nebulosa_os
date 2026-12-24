@@ -111,3 +111,12 @@ pub fn read_event() -> Option<KeyEvent> {
         ev
     }
 }
+
+/// NBL-37: HAL event-source trait over the keyboard ring.
+pub struct KeyboardHandle;
+
+impl hal::input::KeyEventSource for KeyboardHandle {
+    fn read_event(&mut self) -> Option<KeyEvent> {
+        read_event()
+    }
+}

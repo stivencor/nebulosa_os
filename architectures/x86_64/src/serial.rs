@@ -14,3 +14,13 @@ pub fn log(msg: &str) {
     let mut port = serial();
     let _ = writeln!(port, "{msg}");
 }
+
+/// NBL-37: HAL console trait over the 16550 UART.
+pub struct SerialConsole;
+
+impl hal::console::ConsoleOut for SerialConsole {
+    fn write_str(&mut self, s: &str) {
+        let mut uart = serial();
+        let _ = uart.write_str(s);
+    }
+}
