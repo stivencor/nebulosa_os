@@ -986,7 +986,86 @@ fn kernel_main<W: Write>(port: &mut W) {
             );
         }
 
-        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The
+        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The        // ---- [storage] NBL-38 smoke (x86_64): AHCI read-only — read LBA 0
+        // of the harness's test disk (ahci.1) and verify its magic/pattern.
+        // Runs before the user smoke (which ends the boot).
+        {
+            // The AHCI structures go at the TOP of RAM: low frames have been
+            // observed being clobbered by firmware/SMM activity (the HBA
+            // read garbage instead of the CFIS). Reserve 4 KiB x 4 first,
+            // then hand them to the driver — nobody else touches them.
+            let hi = 0x0CD8_F000u64;
+            if let Err(e) =
+                frames.reserve_range(nebulosa_hal::boot::PhysAddr(hi), nebulosa_hal::boot::PhysAddr(0x0CD9_3000))
+            {
+                let _ = writeln!(port, "[storage] FAIL: reserve: {e:?}");
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            let f_list = hi;
+            let f_fis = hi + 0x1000;
+            let f_table = hi + 0x2000;
+            let f_data = hi + 0x3000;
+            nebulosa_x86_64::storage::prepare_frames(
+                f_list,
+                f_fis,
+                f_table,
+                hhdm_offset,
+            );
+            if !nebulosa_x86_64::storage::init(hhdm_offset, &mut frames) {
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            let ata = nebulosa_x86_64::storage::ata_port();
+            // Bring the device to READY: IDENTIFY DEVICE right after the
+            // port COMRESET (the device status starts at SEEK|WRERR).
+            if ata == u32::MAX
+                || !nebulosa_x86_64::storage::identify(ata, f_data)
+            {
+                let _ = writeln!(port, "[storage] FAIL: identify(ata={ata})");
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            let ident = unsafe {
+                core::slice::from_raw_parts((hhdm_offset + f_data) as *const u8, 512)
+            };
+            // Identity words 27..46 are the model string (big-endian bytes).
+            let mut model = [0u8; 40];
+            for (i, w) in ident[54..94].chunks(2).enumerate() {
+                model[i * 2] = w[1];
+                model[i * 2 + 1] = w[0];
+            }
+            let _ = writeln!(
+                port,
+                "[storage] IDENTIFY ok: model = '{}'",
+                core::str::from_utf8(&model).unwrap_or("?").trim_end()
+            );
+            if ata == u32::MAX
+                || !nebulosa_x86_64::storage::read_lba(ata, 0, 1, f_data)
+            {
+                let _ = writeln!(port, "[storage] FAIL: read_lba(ata={ata}, lba=0)");
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            // Readback through the HHDM: magic + deterministic pattern.
+            let buf = unsafe {
+                core::slice::from_raw_parts((hhdm_offset + f_data) as *const u8, 512)
+            };
+            let magic_ok = &buf[..6] == b"NBLDSK";
+            let pattern_ok = buf[6..16]
+                .iter()
+                .enumerate()
+                .all(|(i, b)| *b == ((6 + i) % 251) as u8);
+            if !magic_ok || !pattern_ok {
+                let _ = writeln!(
+                    port,
+                    "[storage] FAIL: magic_ok={magic_ok} pattern_ok={pattern_ok}"
+                );
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            let _ = writeln!(
+                port,
+                "[storage] storage smoke passed: AHCI read LBA 0 verified (magic NBLDSK, ata port {ata})"
+            );
+        }
+
+        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The
         // user program loops: increment its counter page, then int 0x80 with
         // rax=1 (write) and rdi=counter VA. The dispatcher logs each write;
         // after 3 round-trips it rewrites the return frame and the kernel

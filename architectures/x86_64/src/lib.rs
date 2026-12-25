@@ -17,6 +17,7 @@ pub mod interrupts;
 pub mod keyboard;
 pub mod paging;
 pub mod serial;
+pub mod storage;
 pub mod timer;
 pub mod userland;
 
