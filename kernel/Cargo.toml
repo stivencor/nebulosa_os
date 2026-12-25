@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 nebulosa-hal = { path = "../hal" }
+nebulosa-fs = { path = "../nebulosa-fs" }
 # Boot path: Limine (ADR-0002), arch-agnostic protocol.
 limine = "0.6"
 

@@ -1097,6 +1097,39 @@ fn kernel_main<W: Write>(port: &mut W) {
             );
         }
 
+        // ---- [ramfs] NBL-40 smoke (x86_64): the RamFs mounted as a static
+        // (bounded capacity, no alloc) — create, write, read back and list.
+        // Runs before the user smoke (which ends the boot).
+        {
+            use nebulosa_fs::Filesystem;
+            static mut FS: nebulosa_fs::RamFs = nebulosa_fs::RamFs::new();
+            // SAFETY: static mut, single-core boot smoke (IRQ1 may fire but
+            // never touches the filesystem).
+            let fs = unsafe { core::ptr::addr_of_mut!(FS).as_mut().expect("fs") };
+            fs.create("hello.txt").expect("ramfs create");
+            let n = fs
+                .write("hello.txt", b"NEBULOSA-RAMFS")
+                .expect("ramfs write");
+            let mut buf = [0u8; 64];
+            let rn = fs.read("hello.txt", &mut buf).expect("ramfs read");
+            let ok = rn == n && &buf[..rn] == b"NEBULOSA-RAMFS" && fs.file_count() == 1;
+            if !ok {
+                let _ = writeln!(
+                    port,
+                    "[ramfs] FAIL: n={n} read={rn} count={}",
+                    fs.file_count()
+                );
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            let _ = writeln!(
+                port,
+                "[ramfs] ramfs smoke passed: '{}'.create/write/read ({} bytes), {} file(s)",
+                fs.file_name(0).expect("name"),
+                rn,
+                fs.file_count()
+            );
+        }
+
         // ---- [user] NBL-23 smoke (x86_64): first userspace process. The
         // user program loops: increment its counter page, then int 0x80 with
         // rax=1 (write) and rdi=counter VA. The dispatcher logs each write;
