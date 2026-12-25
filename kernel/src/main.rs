@@ -1068,32 +1068,22 @@ fn kernel_main<W: Write>(port: &mut W) {
                 let _ = writeln!(port, "[storage] FAIL: read_lba(ata={ata}, lba=0)");
                 nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
             }
-            // Readback through the HHDM: magic + deterministic pattern.
+            // Readback through the HHDM: the FAT32 boot signature (the disk
+            // is a FAT32 image built by the harness).
             let buf =
                 unsafe { core::slice::from_raw_parts((hhdm_offset + f_data) as *const u8, 512) };
-            // DEBUG: dump the first 32 bytes after the READ DMA.
-            for row in 0..2u32 {
-                let _ = write!(port, "[storage] read[{row}] =");
-                for b in &buf[(row * 16) as usize..((row + 1) * 16) as usize] {
-                    let _ = write!(port, " {b:02x}");
-                }
-                let _ = writeln!(port);
-            }
-            let magic_ok = &buf[..6] == b"NBLDSK";
-            let pattern_ok = buf[6..16]
-                .iter()
-                .enumerate()
-                .all(|(i, b)| *b == ((6 + i) % 251) as u8);
-            if !magic_ok || !pattern_ok {
+            let sig_ok = buf[510] == 0x55 && buf[511] == 0xAA;
+            if !sig_ok {
                 let _ = writeln!(
                     port,
-                    "[storage] FAIL: magic_ok={magic_ok} pattern_ok={pattern_ok}"
+                    "[storage] FAIL: boot signature {:#x}{:#x}",
+                    buf[511], buf[510]
                 );
                 nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
             }
             let _ = writeln!(
                 port,
-                "[storage] storage smoke passed: AHCI read LBA 0 verified (magic NBLDSK, ata port {ata})"
+                "[storage] storage smoke passed: AHCI read LBA 0 verified (FAT32 sig 55 AA, ata port {ata})"
             );
         }
 
@@ -1126,6 +1116,56 @@ fn kernel_main<W: Write>(port: &mut W) {
                 "[ramfs] ramfs smoke passed: '{}'.create/write/read ({} bytes), {} file(s)",
                 fs.file_name(0).expect("name"),
                 rn,
+                fs.file_count()
+            );
+        }
+
+        // ---- [fat32] NBL-41 smoke (x86_64): FAT32 read-only over the AHCI
+        // test disk — mount, list and read HELLO.TXT (the harness builds the
+        // FAT32 image with that file). Runs before the user smoke.
+        {
+            use nebulosa_fs::fat32::{BlockRead, Fat32};
+            use nebulosa_fs::Filesystem as _;
+            struct AhciBlock {
+                frame: u64,
+                hhdm: u64,
+            }
+            impl BlockRead for AhciBlock {
+                fn read_sector(
+                    &mut self,
+                    lba: u32,
+                    buf: &mut [u8; 512],
+                ) -> Result<(), nebulosa_fs::FsError> {
+                    let ata = nebulosa_x86_64::storage::ata_port();
+                    if ata == u32::MAX
+                        || !nebulosa_x86_64::storage::read_lba(ata, lba as u64, 1, self.frame)
+                    {
+                        return Err(nebulosa_fs::FsError::InvalidImage);
+                    }
+                    // Copy the sector from the AHCI frame to the caller's buf
+                    // through the HHDM.
+                    // SAFETY: the frame was just written by read_lba.
+                    let src = (self.hhdm + self.frame) as *const u8;
+                    unsafe {
+                        buf.copy_from_slice(core::slice::from_raw_parts(src, 512));
+                    }
+                    Ok(())
+                }
+            }
+            // SAFETY: static mut, written once during boot init, read-only here.
+            let ahci = unsafe { core::ptr::addr_of!(AHCI_FRAMES).read_volatile() };
+            let block = AhciBlock {
+                frame: ahci[3],
+                hhdm: hhdm_offset,
+            };
+            let mut fs = Fat32::mount(block).expect("fat32 mount");
+            let mut buf = [0u8; 64];
+            let n = fs.read_file("HELLO.TXT", &mut buf).expect("fat32 read");
+            let _ = writeln!(
+                port,
+                "[fat32] FAT32 smoke passed: HELLO.TXT = '{}' ({} bytes), {} file(s)",
+                core::str::from_utf8(&buf[..n]).unwrap_or("?"),
+                n,
                 fs.file_count()
             );
         }

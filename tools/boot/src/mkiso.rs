@@ -177,15 +177,41 @@ fn main() {
         };
         let qemu = env::var("QEMU_X86_64").unwrap_or_else(|_| default.into());
         let mut cmd = Command::new(&qemu);
-        // NBL-38: the boot ISO goes explicitly to AHCI port 0 as an ATAPI
-        // CD-ROM, and a test disk image (magic NBLDSK + deterministic
-        // pattern) to AHCI port 1 as a plain ATA disk for the storage smoke.
+        // NBL-38/NBL-41: the boot ISO goes explicitly to AHCI port 0 as an
+        // ATAPI CD-ROM, and a minimal FAT32 test image (with HELLO.TXT) to
+        // AHCI port 1 as a plain ATA disk for the storage + filesystem smokes.
         let disk_path = workspace.join("target/limine/disk0.img");
         let mut img = vec![0u8; 1024 * 1024];
-        img[..6].copy_from_slice(b"NBLDSK");
-        for (i, b) in img.iter_mut().enumerate().skip(6) {
-            *b = (i % 251) as u8;
+        // BPB (sector 0) matching the nebulosa-fs parser expectations.
+        img[510] = 0x55;
+        img[511] = 0xAA;
+        img[11..13].copy_from_slice(&[0x00, 0x02]); // bytes/sector = 512
+        img[13] = 0x01; // secs/cluster = 1
+        img[14..16].copy_from_slice(&[0x20, 0x00]); // reserved = 32
+        img[16] = 0x02; // nfats = 2
+        img[17..19].copy_from_slice(&[0x00, 0x00]); // root entries = 0
+        img[19..21].copy_from_slice(&[0x00, 0x00]); // total16 = 0
+        img[21] = 0xF8; // media
+        img[22..24].copy_from_slice(&[0x00, 0x00]); // fat16 size = 0
+        img[32..36].copy_from_slice(&[0x00, 0x08, 0x00, 0x00]); // total32 = 2048
+        img[36..40].copy_from_slice(&[0x04, 0x00, 0x00, 0x00]); // fat32 size = 4
+        img[44..48].copy_from_slice(&[0x02, 0x00, 0x00, 0x00]); // root cluster = 2
+                                                                // FATs at sectors 32 and 36: clusters 2 and 3 = EOC.
+        for fat_lba in [32u32, 36u32] {
+            let base = fat_lba as usize * 512;
+            img[base + 8..base + 12].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0x0F]);
+            img[base + 12..base + 16].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0x0F]);
         }
+        // Root dir (cluster 2 = sector 40): one 8.3 entry HELLO.TXT.
+        let root = 40 * 512;
+        img[root..root + 11].copy_from_slice(b"HELLO   TXT");
+        img[root + 11] = 0x20; // attr: archive
+        img[root + 20..root + 22].copy_from_slice(&[0x00, 0x00]); // cluster hi
+        img[root + 26..root + 28].copy_from_slice(&[0x03, 0x00]); // cluster lo = 3
+        img[root + 28..root + 32].copy_from_slice(&[0x09, 0x00, 0x00, 0x00]); // size = 9
+                                                                              // Data (cluster 3 = sector 41): "NBL-FAT32".
+        let data = 41 * 512;
+        img[data..data + 9].copy_from_slice(b"NBL-FAT32");
         fs::write(&disk_path, &img).expect("write disk0.img");
         cmd.arg("-m")
             .arg("256")
