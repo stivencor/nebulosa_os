@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "hal", "architectures/x86_64", "architectures/aarch64", "tools/boot"]
+members = ["kernel", "hal", "nebulosa-fs", "architectures/x86_64", "architectures/aarch64", "tools/boot"]
 
 [workspace.package]
 edition = "2021"

@@ -47,6 +47,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nebulosa-fs"
+version = "0.1.0"
+
+[[package]]
 name = "nebulosa-hal"
 version = "0.1.0"
 
@@ -56,6 +60,7 @@ version = "0.1.0"
 dependencies = [
  "limine",
  "nebulosa-aarch64",
+ "nebulosa-fs",
  "nebulosa-hal",
  "nebulosa-x86_64",
 ]
