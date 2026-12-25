@@ -34,8 +34,6 @@ const REG_PSSTS: u64 = 0x28; // DET = bits 3:0
 const REG_PSCTL: u64 = 0x2C; // DET = bits 3:0 (1 = COMRESET, 0 = off)
 const REG_PSERR: u64 = 0x30; // write 1s to clear
 const REG_PCI_CMD: u64 = 0x38; // command issued bitmap
-const REG_PCTBA: u64 = 0x70; // command table base (128-aligned)
-
 
 static mut HBA_VA: u64 = 0;
 static mut ATA_PORT: u32 = 0xFFFF_FFFF;
@@ -201,9 +199,8 @@ pub fn init(hhdm: u64, alloc: &mut dyn PhysicalFrameAllocator) -> bool {
         // ATA (01,01,00,01) vs ATAPI (01,01,EB,14).
         // SAFETY: the FIS receive frame is ours, prepared before init; the
         // HBA wrote the D2H FIS at offset 0x40 after the COMRESET.
-        let rfis = unsafe {
-            (core::ptr::addr_of!(STRUCT_FIS).read_volatile() + hhdm + 0x40) as *const u8
-        };
+        let rfis =
+            unsafe { (core::ptr::addr_of!(STRUCT_FIS).read_volatile() + hhdm + 0x40) as *const u8 };
         let (lbal, lbam, lbah, scnt) = unsafe {
             (
                 rfis.add(4).read_volatile(),
@@ -294,33 +291,34 @@ pub fn read_generic(port: u32, cmd: u8, lba: u64, count: u32, buf_phys: u64) -> 
     };
     port_wr(port, REG_PCLB, list as u32);
     port_wr(port, REG_PFB, fis as u32);
-    port_wr(port, REG_PCTBA, table as u32);
 
     // Command header 0 (32 bytes): DW0 = flags (CFL=5 dwords) | PRDTL=1 in
-    // bits [31:16]; DW1/DW2 = command table base (64-bit). There is no
+    // bits [31:16]; CTBA (64-bit) lives at byte offset 8 (DW2/DW3) per the
+    // QEMU AHCICmdHdr layout (opts@0, prdtl@2, tbl_addr@8). There is no
     // PxCTBA register — the table address lives in the header.
-    let hdr = to_va(list + 0) as *mut u32;
+    let hdr = to_va(list) as *mut u32;
     // SAFETY: the list frame is exclusively ours (allocated in init).
     unsafe {
         hdr.write_volatile(5 | (1 << 16)); // CFL=5, PRDTL=1
-        hdr.add(1).write_volatile(table as u32); // CTBA low
-        hdr.add(2).write_volatile((table >> 32) as u32); // CTBA high
+        hdr.add(2).write_volatile(table as u32); // CTBA low @8
+        hdr.add(3).write_volatile((table >> 32) as u32); // CTBA high @12
     }
     // Command table: H2D FIS (READ DMA EXT) + one PRDT entry.
     // SAFETY: the table frame is exclusively ours (allocated in init).
     unsafe {
-        let fis = to_va(table + 0) as *mut u8;
+        let fis = to_va(table) as *mut u8;
         fis.write_volatile(0x27); // FIS type: Register H2D
-        // Byte 1 bit 7 = "C" (update command register) — without it QEMU
-        // treats this as a Set-Device-Bits FIS and never runs the command.
+                                  // Byte 1 bit 7 = "C" (update command register) — without it QEMU
+                                  // treats this as a Set-Device-Bits FIS and never runs the command.
         fis.add(1).write_volatile(0x80);
         fis.add(2).write_volatile(cmd);
         fis.add(3).write_volatile(0); // features low
         fis.add(4).write_volatile((lba & 0xFF) as u8); // LBA low
         fis.add(5).write_volatile(((lba >> 8) & 0xFF) as u8); // LBA mid
         fis.add(6).write_volatile(((lba >> 16) & 0xFF) as u8); // LBA high
-        // Device: bit6 = LBA mode, bits 3:0 = LBA 27:24.
-        fis.add(7).write_volatile(0x40 | (((lba >> 24) & 0xF) as u8));
+                                                               // Device: bit6 = LBA mode, bits 3:0 = LBA 27:24.
+        fis.add(7)
+            .write_volatile(0x40 | (((lba >> 24) & 0xF) as u8));
         fis.add(8).write_volatile(((lba >> 24) & 0xFF) as u8); // LBA 31:24
         fis.add(9).write_volatile(((lba >> 32) & 0xFF) as u8); // LBA 39:32
         fis.add(10).write_volatile(((lba >> 40) & 0xFF) as u8); // LBA 47:40
@@ -332,8 +330,9 @@ pub fn read_generic(port: u32, cmd: u8, lba: u64, count: u32, buf_phys: u64) -> 
         let prdt = to_va(table + 0x80) as *mut u32;
         prdt.write_volatile(buf_phys as u32);
         prdt.add(1).write_volatile((buf_phys >> 32) as u32);
-        prdt.add(2).write_volatile(count * 512 - 1); // byte count - 1
-        prdt.add(3).write_volatile(0); // no interrupt on completion
+        // QEMU's AHCI_SG layout: addr@0, reserved@8, flags_size@12 — the
+        // DBC (byte count - 1) lives at +12, NOT at +8 like the spec says.
+        prdt.add(3).write_volatile(count * 512 - 1); // byte count - 1
     }
 
     // Clear SERR, restart the engine (FRE then ST).
@@ -368,18 +367,14 @@ pub fn read_generic(port: u32, cmd: u8, lba: u64, count: u32, buf_phys: u64) -> 
             d32(12) & 0xFFFF
         );
         for k in 0..5u64 {
-            let _ = writeln!(
-                p,
-                "[storage] cfis[{k}] = {:#x}",
-                unsafe { (to_va(table + k * 4) as *const u32).read_volatile() }
-            );
+            let _ = writeln!(p, "[storage] cfis[{k}] = {:#x}", unsafe {
+                (to_va(table + k * 4) as *const u32).read_volatile()
+            });
         }
         for k in 0..4u64 {
-            let _ = writeln!(
-                p,
-                "[storage] prdt[{k}] = {:#x}",
-                unsafe { (to_va(table + 0x80 + k * 4) as *const u32).read_volatile() }
-            );
+            let _ = writeln!(p, "[storage] prdt[{k}] = {:#x}", unsafe {
+                (to_va(table + 0x80 + k * 4) as *const u32).read_volatile()
+            });
         }
         return false;
     }
