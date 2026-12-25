@@ -10,6 +10,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod fat32;
+
 /// Maximum number of files in the RamFs.
 pub const MAX_FILES: usize = 16;
 /// Maximum length of a file name (bytes, excluding the NUL).
@@ -20,6 +22,10 @@ pub const MAX_FILE_SIZE: usize = 4096;
 /// Filesystem operation errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsError {
+    /// The backend is read-only (FAT32 spike).
+    ReadOnly,
+    /// The disk image is malformed (boot signature, BPB fields).
+    InvalidImage,
     /// The named file does not exist.
     NotFound,
     /// A file with that name already exists.
