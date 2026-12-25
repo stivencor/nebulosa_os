@@ -1170,30 +1170,44 @@ fn kernel_main<W: Write>(port: &mut W) {
             );
         }
 
-        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The
-        // user program loops: increment its counter page, then int 0x80 with
-        // rax=1 (write) and rdi=counter VA. The dispatcher logs each write;
-        // after 3 round-trips it rewrites the return frame and the kernel
-        // regains control (userland::user_smoke_after prints [ready] and
-        // exits) — so this call never returns.
+        // ---- [user] NBL-43 smoke (x86_64): syscalls v1 — phase 1 calls an
+        // unknown nr (99) and verifies the controlled error reached rax
+        // (u64::MAX); phase 2 loops write (nr=1). After 3 round-trips the
+        // dispatcher rewrites the return frame and the kernel regains
+        // control (userland::user_smoke_after prints [ready] and exits) —
+        // so this call never returns.
         {
             const USER_CODE_VA: u64 = 0x4000_0000;
             const USER_DATA_VA: u64 = 0x4000_1000;
             const USER_STACK_VA: u64 = 0x4000_2000;
-            // loop:                      @ +0
-            //   inc qword [DATA]         @ +0    (48 FF 04 25 disp32)
-            //   mov eax, 1               @ +8    (write nr)
-            //   mov rdi, DATA            @ +13
-            //   mov esi, 8               @ +23
-            //   int 0x80                 @ +28
-            //   jmp loop                 @ +30   (rel8 = -32 = 0xE0)
-            static USER_CODE: [u8; 32] = {
+            // loop:                      @ +21
+            //   inc qword [DATA]         @ +21   (48 FF 04 25 disp32)
+            //   mov eax, 1               @ +29   (B8 01 00 00 00)
+            //   mov rdi, DATA            @ +34   (48 BF disp64)
+            //   int 0x80                 @ +44   (CD 80)
+            //   jmp loop                 @ +46   (EB D5)
+            // bad:                       @ +48
+            //   mov rax, [0]             @ +48   (48 8B 04 25 00000000)
+            //   jmp bad                  @ +56   (EB F6)
+            static USER_CODE: [u8; 58] = {
                 let d32 = (USER_DATA_VA as u32).to_le_bytes();
-                let d64 = USER_DATA_VA.to_le_bytes();
+                let d32b = ((USER_DATA_VA + 8) as u32).to_le_bytes();
                 [
-                    0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2], d32[3], 0xB8, 0x01, 0x00, 0x00,
-                    0x00, 0x48, 0xBF, d64[0], d64[1], d64[2], d64[3], d64[4], d64[5], d64[6],
-                    d64[7], 0xBE, 0x08, 0x00, 0x00, 0x00, 0xCD, 0x80, 0xEB, 0xE0,
+                    0xB8, 0x63, 0x00, 0x00, 0x00, // +0  mov eax, 99
+                    0xCD, 0x80, // +5  int 0x80 → error in rax
+                    0x48, 0x83, 0xF8, 0xFF, // +7  cmp rax, -1
+                    0x75, 0x23, // +11 jne bad (+48)
+                    0x48, 0x89, 0x04, 0x25, d32b[0], d32b[1], d32b[2],
+                    d32b[3], // +13 mov [DATA+8], rax
+                    0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2],
+                    d32[3], // +21 inc qword [DATA]
+                    0xB8, 0x01, 0x00, 0x00, 0x00, // +29 mov eax, 1
+                    0x48, 0xBF, d32[0], d32[1], d32[2], d32[3], 0x00, 0x00, 0x00,
+                    0x00, // +34 mov rdi, DATA
+                    0xCD, 0x80, // +44 int 0x80 (write)
+                    0xEB, 0xE5, // +46 jmp loop (+21)
+                    0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, // +48 bad: mov rax, [0]
+                    0xEB, 0xF6, // +56 jmp bad
                 ]
             };
 
@@ -1215,7 +1229,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                 nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
             }
             if let Err(e) =
-                proc.map_user_bytes(hhdm_offset, USER_DATA_VA, &[0u8; 8], false, &mut frames)
+                proc.map_user_bytes(hhdm_offset, USER_DATA_VA, &[0u8; 16], false, &mut frames)
             {
                 let _ = writeln!(port, "[user] FAIL: map data: {e:?}");
                 nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
