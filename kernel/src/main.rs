@@ -46,6 +46,13 @@ static END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 /// Spike cap on translated memory regions.
 const MAX_REGIONS: usize = 256;
 
+/// NBL-38: frames reserved for the AHCI command engine (list, FIS receive,
+/// command table, data buffer). Filled right after the frame bitmap exists,
+/// before anything else allocates — later allocator frames may collide with
+/// persistent structures (page tables created by map_kernel_mmio).
+#[cfg(target_arch = "x86_64")]
+static mut AHCI_FRAMES: [u64; 4] = [0; 4];
+
 fn map_region_type(t: u64) -> MemoryRegionType {
     match t {
         limine::memmap::MEMMAP_USABLE => MemoryRegionType::Usable,
@@ -233,6 +240,43 @@ fn kernel_main<W: Write>(port: &mut W) {
         frames.allocated_frames(),
         frames.free_frames()
     );
+
+    // ---- [storage] NBL-38: reserve 4 frames for the AHCI command engine
+    // right after the bitmap exists — before anything else allocates. The
+    // allocator's later allocations hand out frames that other persistent
+    // structures (page tables created by map_kernel_mmio) may still use, and
+    // the HBA's DMA then reads stale content at its CTBA.
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: static mut, set once during boot init.
+        {
+            for idx in 0..4 {
+                match frames.alloc() {
+                    Some(p) => {
+                        // SAFETY: static mut, single-core boot init.
+                        unsafe {
+                            core::ptr::addr_of_mut!(AHCI_FRAMES)
+                                .cast::<u64>()
+                                .add(idx)
+                                .write_volatile(p.0);
+                        }
+                    }
+                    None => {
+                        let _ = writeln!(port, "[mem] FAIL: AHCI frame reserve");
+                        // The failure path lives in the arch module; use a
+                        // panic instead — no exit_qemu in this scope yet.
+                        panic!("AHCI frame reserve");
+                    }
+                }
+            }
+        }
+        let f = unsafe { core::ptr::addr_of!(AHCI_FRAMES).read_volatile() };
+        let _ = writeln!(
+            port,
+            "[mem] AHCI frames reserved: {:#x} {:#x} {:#x} {:#x}",
+            f[0], f[1], f[2], f[3]
+        );
+    }
 
     // ---- [threads] NBL-22 smoke (x86_64): two kernel threads alternate
     // cooperatively via switch_to; the log must show strict alternation.
@@ -986,7 +1030,74 @@ fn kernel_main<W: Write>(port: &mut W) {
             );
         }
 
-        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The
+        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The        // ---- [storage] NBL-38 smoke (x86_64): AHCI read-only — read LBA 0
+        // of the harness's test disk (ahci.1) and verify its magic/pattern.
+        // Runs before the user smoke (which ends the boot).
+        {
+            // SAFETY: static mut, written once during boot init, read-only
+            // here.
+            let ahci_frames = unsafe { core::ptr::addr_of!(AHCI_FRAMES).read_volatile() };
+            // Frames reserved right after the bitmap existed (see [mem]):
+            // other persistent structures may use later allocator frames.
+            let f_list = ahci_frames[0];
+            let f_fis = ahci_frames[1];
+            let f_table = ahci_frames[2];
+            let f_data = ahci_frames[3];
+            nebulosa_x86_64::storage::prepare_frames(f_list, f_fis, f_table, hhdm_offset);
+            if !nebulosa_x86_64::storage::init(hhdm_offset, &mut frames) {
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            let ata = nebulosa_x86_64::storage::ata_port();
+            // Bring the device to READY: IDENTIFY DEVICE right after the
+            // port COMRESET (the device status starts at SEEK|WRERR).
+            if ata == u32::MAX || !nebulosa_x86_64::storage::identify(ata, f_data) {
+                let _ = writeln!(port, "[storage] FAIL: identify(ata={ata})");
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            let ident =
+                unsafe { core::slice::from_raw_parts((hhdm_offset + f_data) as *const u8, 512) };
+            // DEBUG: dump the first 32 bytes of the IDENTIFY buffer.
+            for row in 0..2u32 {
+                let _ = write!(port, "[storage] ident[{row}] =");
+                for b in &ident[(row * 16) as usize..((row + 1) * 16) as usize] {
+                    let _ = write!(port, " {b:02x}");
+                }
+                let _ = writeln!(port);
+            }
+            if ata == u32::MAX || !nebulosa_x86_64::storage::read_lba(ata, 0, 1, f_data) {
+                let _ = writeln!(port, "[storage] FAIL: read_lba(ata={ata}, lba=0)");
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            // Readback through the HHDM: magic + deterministic pattern.
+            let buf =
+                unsafe { core::slice::from_raw_parts((hhdm_offset + f_data) as *const u8, 512) };
+            // DEBUG: dump the first 32 bytes after the READ DMA.
+            for row in 0..2u32 {
+                let _ = write!(port, "[storage] read[{row}] =");
+                for b in &buf[(row * 16) as usize..((row + 1) * 16) as usize] {
+                    let _ = write!(port, " {b:02x}");
+                }
+                let _ = writeln!(port);
+            }
+            let magic_ok = &buf[..6] == b"NBLDSK";
+            let pattern_ok = buf[6..16]
+                .iter()
+                .enumerate()
+                .all(|(i, b)| *b == ((6 + i) % 251) as u8);
+            if !magic_ok || !pattern_ok {
+                let _ = writeln!(
+                    port,
+                    "[storage] FAIL: magic_ok={magic_ok} pattern_ok={pattern_ok}"
+                );
+                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            }
+            let _ = writeln!(
+                port,
+                "[storage] storage smoke passed: AHCI read LBA 0 verified (magic NBLDSK, ata port {ata})"
+            );
+        }
+
+        // ---- [user] NBL-23 smoke (x86_64): first userspace process. The
         // user program loops: increment its counter page, then int 0x80 with
         // rax=1 (write) and rdi=counter VA. The dispatcher logs each write;
         // after 3 round-trips it rewrites the return frame and the kernel

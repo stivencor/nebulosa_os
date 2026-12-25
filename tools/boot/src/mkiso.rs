@@ -177,10 +177,31 @@ fn main() {
         };
         let qemu = env::var("QEMU_X86_64").unwrap_or_else(|_| default.into());
         let mut cmd = Command::new(&qemu);
+        // NBL-38: the boot ISO goes explicitly to AHCI port 0 as an ATAPI
+        // CD-ROM, and a test disk image (magic NBLDSK + deterministic
+        // pattern) to AHCI port 1 as a plain ATA disk for the storage smoke.
+        let disk_path = workspace.join("target/limine/disk0.img");
+        let mut img = vec![0u8; 1024 * 1024];
+        img[..6].copy_from_slice(b"NBLDSK");
+        for (i, b) in img.iter_mut().enumerate().skip(6) {
+            *b = (i % 251) as u8;
+        }
+        fs::write(&disk_path, &img).expect("write disk0.img");
         cmd.arg("-m")
             .arg("256")
+            .arg("-device")
+            .arg("ich9-ahci,id=ahci")
             .arg("-drive")
-            .arg(format!("format=raw,file={}", iso.display()))
+            .arg(format!("format=raw,if=none,id=cd0,file={}", iso.display()))
+            .arg("-device")
+            .arg("ide-cd,drive=cd0,bus=ahci.0")
+            .arg("-drive")
+            .arg(format!(
+                "format=raw,if=none,id=dk0,file={}",
+                disk_path.display()
+            ))
+            .arg("-device")
+            .arg("ide-hd,drive=dk0,bus=ahci.1")
             .arg("-drive")
             .arg(format!(
                 "if=pflash,format=raw,unit=0,file={},readonly=on",
