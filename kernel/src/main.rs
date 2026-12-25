@@ -990,21 +990,10 @@ fn kernel_main<W: Write>(port: &mut W) {
         // of the harness's test disk (ahci.1) and verify its magic/pattern.
         // Runs before the user smoke (which ends the boot).
         {
-            // The AHCI structures go at the TOP of RAM: low frames have been
-            // observed being clobbered by firmware/SMM activity (the HBA
-            // read garbage instead of the CFIS). Reserve 4 KiB x 4 first,
-            // then hand them to the driver — nobody else touches them.
-            let hi = 0x0CD8_F000u64;
-            if let Err(e) =
-                frames.reserve_range(nebulosa_hal::boot::PhysAddr(hi), nebulosa_hal::boot::PhysAddr(0x0CD9_3000))
-            {
-                let _ = writeln!(port, "[storage] FAIL: reserve: {e:?}");
-                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
-            }
-            let f_list = hi;
-            let f_fis = hi + 0x1000;
-            let f_table = hi + 0x2000;
-            let f_data = hi + 0x3000;
+            let f_list = frames.alloc().map(|p| p.0).expect("list frame");
+            let f_fis = frames.alloc().map(|p| p.0).expect("fis frame");
+            let f_table = frames.alloc().map(|p| p.0).expect("table frame");
+            let f_data = frames.alloc().map(|p| p.0).expect("data frame");
             nebulosa_x86_64::storage::prepare_frames(
                 f_list,
                 f_fis,
