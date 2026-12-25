@@ -11,10 +11,11 @@
 //!   user buffer through its user VA directly (the real design uses
 //!   STAC/CLAC around user-memory access, or a copy via the phys map).
 //!
-//! The syscall contract for the smoke: `rax=1` → write (rdi = user VA of an
-//! u64 counter, rsi = len). After 3 round-trips the dispatcher rewrites the
-//! CPU-pushed return frame to land in the kernel (`x86_64_user_resume`),
-//! which proves kernel control is regained safely.
+//! The syscall contract (v1 table, NBL-43): `rax=1` → write (rdi = user VA
+//! of an u64 counter), `rax=2` → get_ticks, `rax=3` → exit. Unknown nr
+//! returns u64::MAX in rax (controlled error). After 3 writes the dispatcher
+//! rewrites the CPU-pushed return frame to land in the kernel
+//! (`x86_64_user_resume`), which proves kernel control is regained safely.
 
 use crate::serial;
 use core::arch::asm;
@@ -168,36 +169,77 @@ struct SyscallRegs {
     r11: u64,
 }
 
+/// Syscall numbers (v1 table — NBL-43).
+const NR_WRITE: u64 = 1;
+const NR_GET_TICKS: u64 = 2;
+const NR_EXIT: u64 = 3;
+/// Return value for unimplemented syscalls (controlled error, no panic).
+const SYSCALL_ERR: u64 = u64::MAX;
+
+/// Validates that a user pointer falls within the user VA range (below the
+/// kernel half). The page tables provide the real security; this check is
+/// the kernel-side sanity gate before any pointer dereference.
+fn is_user_ptr(ptr: u64, len: u64) -> bool {
+    const USER_BASE: u64 = 0x4000_0000;
+    const USER_LIMIT: u64 = 0x5000_0000;
+    ptr >= USER_BASE && ptr.checked_add(len).is_some_and(|end| end <= USER_LIMIT)
+}
+
+/// Writes a return value into the saved rax (visible to the user after
+/// iretq).
+fn set_return(regs: &mut SyscallRegs, val: u64) {
+    regs.rax = val;
+}
+
+/// Rewrites the CPU-pushed return frame so the next iretq lands in the
+/// kernel (x86_64_user_resume) instead of returning to ring 3.
+fn terminate_to_kernel(regs: &mut SyscallRegs) {
+    // SAFETY: the frame is [RIP, CS, RFLAGS, RSP, SS] right above the saved
+    // regs; RSP0 stack is exclusively ours in the handler.
+    unsafe {
+        let frame = (regs as *const SyscallRegs).byte_add(72) as *mut u64;
+        frame.write_volatile(x86_64_user_resume as *const () as u64);
+        frame.add(1).write_volatile(KERNEL_CS);
+        frame.add(2).write_volatile(0x2); // RFLAGS, IF=0
+        let resume_top = VirtAddr::from_ptr(core::ptr::addr_of!(RESUME_STACK)) + 4096u64;
+        frame.add(3).write_volatile(resume_top.as_u64());
+        frame.add(4).write_volatile(KERNEL_SS);
+    }
+}
+
 /// The syscall dispatcher: runs on the RSP0 kernel stack, ring 0, IF=0.
-extern "C" fn syscall_dispatch(regs: &SyscallRegs) {
+/// Table-driven (NBL-43): each nr maps to a controlled handler; unknown nr
+/// returns a controlled error in rax (no panic, no escalation).
+extern "C" fn syscall_dispatch(regs: &mut SyscallRegs) {
     match regs.rax {
-        1 => {
-            // write: the buffer is the user's counter page — read through the
-            // user VA (CR3 is the process; SMAP cleared, see init).
-            let n = unsafe { (regs.rdi as *const u64).read_volatile() };
+        NR_WRITE => {
+            let ptr = regs.rdi;
+            if !is_user_ptr(ptr, 8) {
+                set_return(regs, SYSCALL_ERR);
+                return;
+            }
+            // SAFETY: the pointer is in the user range and mapped (the
+            // process's page tables protect kernel memory).
+            let n = unsafe { (ptr as *const u64).read_volatile() };
             let mut port = serial::serial();
             let _ = writeln!(port, "[user] syscall write n={n}");
+            set_return(regs, n);
             if n >= 3 {
-                // Smoke complete: rewrite the CPU-pushed return frame to land
-                // back in the kernel instead of returning to ring 3.
-                // SAFETY: the frame is [RIP, CS, RFLAGS, RSP, SS] right above
-                // the saved regs (see the stub); RSP0 stack is exclusively
-                // ours here.
-                unsafe {
-                    let frame = (regs as *const SyscallRegs).byte_add(72) as *mut u64;
-                    frame.write_volatile(x86_64_user_resume as *const () as u64);
-                    frame.add(1).write_volatile(KERNEL_CS);
-                    frame.add(2).write_volatile(0x2); // RFLAGS, IF=0
-                    let resume_top =
-                        VirtAddr::from_ptr(core::ptr::addr_of!(RESUME_STACK)) + 4096u64;
-                    frame.add(3).write_volatile(resume_top.as_u64());
-                    frame.add(4).write_volatile(KERNEL_SS);
-                }
+                terminate_to_kernel(regs);
             }
         }
+        NR_GET_TICKS => {
+            set_return(regs, crate::timer::ticks());
+        }
+        NR_EXIT => {
+            terminate_to_kernel(regs);
+        }
         other => {
+            // Controlled error: unknown syscalls return an error code in
+            // rax without crashing the process.
+            set_return(regs, SYSCALL_ERR);
             let mut port = serial::serial();
-            let _ = writeln!(port, "[user] unknown syscall nr={other} (ignored)");
+            let _ = writeln!(port, "[user] unknown syscall nr={other} (error returned)");
         }
     }
 }
@@ -227,7 +269,17 @@ core::arch::global_asm!(
     "push rax",
     "mov rdi, rsp",
     "call {dispatch}",
-    "add rsp, 72",
+    // Restore the saved GP registers so the dispatcher's return value
+    // (saved rax) is visible to the user after iretq.
+    "pop rax",
+    "pop rdi",
+    "pop rsi",
+    "pop rdx",
+    "pop rcx",
+    "pop r8",
+    "pop r9",
+    "pop r10",
+    "pop r11",
     "iretq",
     // Kernel landing for the rewritten exit frame (RSP = RESUME_STACK top).
     "x86_64_user_resume:",
