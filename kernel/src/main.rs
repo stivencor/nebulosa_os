@@ -1170,10 +1170,13 @@ fn kernel_main<W: Write>(port: &mut W) {
             );
         }
 
-        // ---- [user] NBL-43 smoke (x86_64): syscalls v1 — phase 1 calls an
-        // unknown nr (99) and verifies the controlled error reached rax
-        // (u64::MAX); phase 2 loops write (nr=1). After 3 round-trips the
-        // dispatcher rewrites the return frame and the kernel regains
+        // ---- [user] NBL-44 smoke (x86_64): syscalls v1 + IPC endpoints.
+        // Phase 1: unknown nr (99) returns a controlled error (u64::MAX).
+        // Phase 2: ipc_send to a never-created endpoint with a wrong token
+        // is DENIED. Phase 3: ipc_send(ep 0, token 42) queues the payload
+        // and ipc_recv reads it back; the user verifies word 0. Phase 4:
+        // the write loop proves the process keeps working. After 3 writes
+        // the dispatcher rewrites the return frame and the kernel regains
         // control (userland::user_smoke_after prints [ready] and exits) —
         // so this call never returns.
         {
@@ -1189,25 +1192,56 @@ fn kernel_main<W: Write>(port: &mut W) {
             // bad:                       @ +48
             //   mov rax, [0]             @ +48   (48 8B 04 25 00000000)
             //   jmp bad                  @ +56   (EB F6)
-            static USER_CODE: [u8; 58] = {
+            const PAYLOAD: [u64; 4] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+            static USER_CODE: [u8; 170] = {
                 let d32 = (USER_DATA_VA as u32).to_le_bytes();
-                let d32b = ((USER_DATA_VA + 8) as u32).to_le_bytes();
+                let d32b = ((USER_DATA_VA + 32) as u32).to_le_bytes();
+                let w0 = (PAYLOAD[0] as u32).to_le_bytes();
                 [
-                    0xB8, 0x63, 0x00, 0x00, 0x00, // +0  mov eax, 99
-                    0xCD, 0x80, // +5  int 0x80 → error in rax
-                    0x48, 0x83, 0xF8, 0xFF, // +7  cmp rax, -1
-                    0x75, 0x23, // +11 jne bad (+48)
-                    0x48, 0x89, 0x04, 0x25, d32b[0], d32b[1], d32b[2],
-                    d32b[3], // +13 mov [DATA+8], rax
+                    0xB8, 0x63, 0x00, 0x00, 0x00, // +0   mov eax, 99
+                    0xCD, 0x80, // +5   int 0x80 → error in rax
+                    0x48, 0x83, 0xF8, 0xFF, // +7   cmp rax, -1
+                    0x0F, 0x85, 0x8F, 0x00, 0x00, 0x00, // +11  jne bad (+160)
+                    // denial: ipc_send(ep=1, token=999) — endpoint never created
+                    0xB8, 0x04, 0x00, 0x00, 0x00, // +17  mov eax, 4 (send)
+                    0xBF, 0x01, 0x00, 0x00, 0x00, // +22  mov edi, 1
+                    0xBE, 0xE7, 0x03, 0x00, 0x00, // +27  mov esi, 999 (wrong token)
+                    0xCD, 0x80, // +32  int 0x80 → DENIED
+                    0x48, 0x83, 0xF8, 0xFF, // +34  cmp rax, -1
+                    0x0F, 0x85, 0x74, 0x00, 0x00, 0x00, // +38  jne bad
+                    // send: ipc_send(ep=0, token=42, DATA, 4 words)
+                    0xB8, 0x04, 0x00, 0x00, 0x00, // +44  mov eax, 4
+                    0x31, 0xFF, // +49  xor edi, edi (ep 0)
+                    0xBE, 0x2A, 0x00, 0x00, 0x00, // +51  mov esi, 42
+                    0xBA, d32[0], d32[1], d32[2], d32[3], // +56  mov edx, DATA
+                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +61  mov r10d, 4
+                    0xCD, 0x80, // +67  int 0x80 → queued
+                    0x48, 0x83, 0xF8, 0x00, // +69  cmp rax, 0 (success)
+                    0x0F, 0x85, 0x51, 0x00, 0x00, 0x00, // +73  jne bad
+                    // recv: ipc_recv(ep=0, token=42, DATA+32, 4 words)
+                    0xB8, 0x05, 0x00, 0x00, 0x00, // +79  mov eax, 5
+                    0x31, 0xFF, // +84  xor edi, edi
+                    0xBE, 0x2A, 0x00, 0x00, 0x00, // +86  mov esi, 42
+                    0xBA, d32b[0], d32b[1], d32b[2], d32b[3], // +91  mov edx, DATA+32
+                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +96  mov r10d, 4
+                    0xCD, 0x80, // +102 int 0x80 → dequeued into DATA+32
+                    0x48, 0x85, 0xC0, // +104 test rax, rax
+                    0x0F, 0x85, 0x2F, 0x00, 0x00, 0x00, // +107 jne bad
+                    // verify the first received word matches the payload
+                    0x48, 0x8B, 0x04, 0x25, d32b[0], d32b[1], d32b[2],
+                    d32b[3], // +113 mov rax, [DATA+32]
+                    0x48, 0x3D, w0[0], w0[1], w0[2], w0[3], // +121 cmp rax, PAYLOAD[0]
+                    0x0F, 0x85, 0x1B, 0x00, 0x00, 0x00, // +127 jne bad
+                    // write loop (proves the process keeps working after IPC)
                     0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2],
-                    d32[3], // +21 inc qword [DATA]
-                    0xB8, 0x01, 0x00, 0x00, 0x00, // +29 mov eax, 1
+                    d32[3], // +133 inc qword [DATA] [loop]
+                    0xB8, 0x01, 0x00, 0x00, 0x00, // +141 mov eax, 1
                     0x48, 0xBF, d32[0], d32[1], d32[2], d32[3], 0x00, 0x00, 0x00,
-                    0x00, // +34 mov rdi, DATA
-                    0xCD, 0x80, // +44 int 0x80 (write)
-                    0xEB, 0xE5, // +46 jmp loop (+21)
-                    0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, // +48 bad: mov rax, [0]
-                    0xEB, 0xF6, // +56 jmp bad
+                    0x00, // +146 mov rdi, DATA
+                    0xCD, 0x80, // +156 int 0x80 (write)
+                    0xEB, 0xE5, // +158 jmp loop (+133)
+                    0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, // +160 bad: mov rax, [0]
+                    0xEB, 0xF6, // +168 jmp bad
                 ]
             };
 
@@ -1228,8 +1262,14 @@ fn kernel_main<W: Write>(port: &mut W) {
                 let _ = writeln!(port, "[user] FAIL: map code: {e:?}");
                 nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
             }
+            // Data page: +0..32 = the payload the user sends through IPC,
+            // +32..64 = the recv target (zeroed).
+            let mut data_page = [0u8; 64];
+            for (i, w) in PAYLOAD.iter().enumerate() {
+                data_page[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+            }
             if let Err(e) =
-                proc.map_user_bytes(hhdm_offset, USER_DATA_VA, &[0u8; 16], false, &mut frames)
+                proc.map_user_bytes(hhdm_offset, USER_DATA_VA, &data_page, false, &mut frames)
             {
                 let _ = writeln!(port, "[user] FAIL: map data: {e:?}");
                 nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
@@ -1240,6 +1280,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                 nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
             }
             let _ = writeln!(port, "[user] entering ring 3 at {USER_CODE_VA:#x}");
+            nebulosa_x86_64::userland::ipc_init();
             // SAFETY: the code/data/stack pages are mapped in the process
             // space (switched below); the user never returns — the exit path
             // resumes in userland's kernel tail.
