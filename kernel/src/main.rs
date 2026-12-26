@@ -1358,7 +1358,27 @@ fn kernel_main<W: Write>(port: &mut W) {
                     let _ = writeln!(port, "[procs] FAIL: map stack: {e:?}");
                     nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
                 }
+                // W^X verification (NBL-48): the code page must be RX (not
+                // writable) and the data page RW+NX (not executable).
+                let (cw, cx) = space
+                    .user_pte_flags(hhdm_offset, USER_CODE_VA)
+                    .expect("code pte");
+                let (dw, dx) = space
+                    .user_pte_flags(hhdm_offset, USER_DATA_VA)
+                    .expect("data pte");
+                if cw || !cx {
+                    let _ = writeln!(port, "[procs] FAIL: W^X code page (w={cw} x={cx})");
+                    nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                }
+                if !dw || dx {
+                    let _ = writeln!(port, "[procs] FAIL: W^X data page (w={dw} x={dx})");
+                    nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                }
             }
+            let _ = writeln!(
+                port,
+                "[procs] W^X verified: code RX, data RW+NX (both processes)"
+            );
             nebulosa_x86_64::userland::ipc_init();
             let user = nebulosa_x86_64::userland::init();
             nebulosa_x86_64::userland::proc_init(
