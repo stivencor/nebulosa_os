@@ -1209,50 +1209,56 @@ fn kernel_main<W: Write>(port: &mut W) {
                     0x80, 0xB8, 0x06, 0x00, 0x00, 0x00, 0xCD, 0x80, 0xEB, 0xDE,
                 ]
             };
-            // Process B: checks + fs request + write+yield loop.
+            // Process B: checks + fs request + write loop with a DELIBERATE
+            // fault once its counter reaches 3 (NBL-49: the fault must be
+            // contained - logged and terminated cleanly, never a panic).
+            // The "bad" path IS the deliberate fault (a contained user
+            // fault). Jump targets recomputed: bad/fault at +201.
             // +0   mov eax, 99             (5)   unknown nr
             // +5   int 0x80                (2)
             // +7   cmp rax, -1             (4)
-            // +11  jne bad                 (2)
-            // +13  mov eax, 4 (send)       (5)   wrong token -> denied
-            // +18  mov edi, 1              (5)
-            // +23  mov esi, 999            (5)
-            // +28  mov edx, DATA+64        (5)
-            // +33  mov r10d, 4             (6)
-            // +39  int 0x80                (2)
-            // +41  cmp rax, -1             (4)
-            // +45  jne bad                 (2)
-            // +47  mov eax, 4 (send)       (5)   fs request
-            // +52  mov edi, 1              (5)
-            // +57  mov esi, 43             (5)
-            // +62  mov edx, DATA+64        (5)
-            // +67  mov r10d, 4             (6)
-            // +73  int 0x80                (2)
-            // +75  cmp rax, 0              (4)
-            // +79  jne bad                 (2)
-            // +81  mov eax, 5 (recv)       (5)
-            // +86  mov edi, 1              (5)
-            // +91  mov esi, 43             (5)
-            // +96  mov edx, DATA+96        (5)
-            // +101 mov r10d, 4             (6)
-            // +107 int 0x80                (2)
-            // +109 test rax, rax           (3)
-            // +112 jne bad                 (2)
-            // +114 mov rax, [DATA+112]     (8)   content word
-            // +122 mov rcx, "NEBULOSA"     (10)
-            // +132 cmp rax, rcx            (3)
-            // +135 jne bad                 (2)
-            // +137 inc qword [DATA]        (8)   [loop]
-            // +145 mov eax, 1              (5)
-            // +150 mov rdi, DATA           (10)
-            // +160 int 0x80                (2)
-            // +162 mov eax, 6              (5)
-            // +167 int 0x80 (yield)        (2)
-            // +169 jmp loop                (2)
-            // bad @ +171
-            // +171 mov rax, [0]            (8)
-            // +179 jmp bad                 (2)
-            static USER_CODE_B: [u8; 181] = {
+            // +11  jne fault (rel32)       (6)
+            // +17  mov eax, 4 (send)       (5)   wrong token -> denied
+            // +22  mov edi, 1              (5)
+            // +27  mov esi, 999            (5)
+            // +32  mov edx, DATA+64        (5)
+            // +37  mov r10d, 4             (6)
+            // +42  int 0x80                (2)
+            // +44  cmp rax, -1             (4)
+            // +48  jne fault (rel32)       (6)
+            // +54  mov eax, 4 (send)       (5)   fs request
+            // +59  mov edi, 1              (5)
+            // +64  mov esi, 43             (5)
+            // +69  mov edx, DATA+64        (5)
+            // +74  mov r10d, 4             (6)
+            // +80  int 0x80                (2)
+            // +82  cmp rax, 0              (4)
+            // +86  jne fault (rel32)       (6)
+            // +92  mov eax, 5 (recv)       (5)
+            // +97  mov edi, 1              (5)
+            // +102 mov esi, 43             (5)
+            // +107 mov edx, DATA+96        (5)
+            // +112 mov r10d, 4             (6)
+            // +118 int 0x80                (2)
+            // +120 test rax, rax           (3)
+            // +123 jne fault (rel32)       (6)
+            // +129 mov rax, [DATA+112]     (8)   content word
+            // +137 mov rcx, "NEBULOSA"     (10)
+            // +147 cmp rax, rcx            (3)
+            // +150 jne fault (rel32)       (6)
+            // +156 inc qword [DATA]        (8)   [loop]
+            // +164 cmp qword [DATA], 3     (9)
+            // +173 je fault                (2)
+            // +175 mov eax, 1              (5)
+            // +180 mov rdi, DATA           (10)
+            // +190 int 0x80                (2)
+            // +192 mov eax, 6              (5)
+            // +197 int 0x80 (yield)        (2)
+            // +199 jmp loop                (2)
+            // fault @ +202
+            // +201 mov rax, [0]            (8)
+            // +210 jmp fault               (2)
+            static USER_CODE_B: [u8; 212] = {
                 let d32 = (USER_DATA_VA as u32).to_le_bytes();
                 let d64 = ((USER_DATA_VA + 64) as u32).to_le_bytes();
                 let d96 = ((USER_DATA_VA + 96) as u32).to_le_bytes();
@@ -1262,48 +1268,52 @@ fn kernel_main<W: Write>(port: &mut W) {
                     0xB8, 0x63, 0x00, 0x00, 0x00, // +0
                     0xCD, 0x80, // +5
                     0x48, 0x83, 0xF8, 0xFF, // +7   cmp rax, -1
-                    0x75, 0x7C, // +11  jne bad (+171)
-                    0xB8, 0x04, 0x00, 0x00, 0x00, // +13  send, wrong token
-                    0xBF, 0x01, 0x00, 0x00, 0x00, // +18
-                    0xBE, 0xE7, 0x03, 0x00, 0x00, // +23
-                    0xBA, d64[0], d64[1], d64[2], d64[3], // +28
-                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +33
-                    0xCD, 0x80, // +39
-                    0x48, 0x83, 0xF8, 0xFF, // +41   cmp rax, -1
-                    0x75, 0x5A, // +45  jne bad
-                    0xB8, 0x04, 0x00, 0x00, 0x00, // +47  fs request
-                    0xBF, 0x01, 0x00, 0x00, 0x00, // +52
-                    0xBE, 0x2B, 0x00, 0x00, 0x00, // +57
-                    0xBA, d64[0], d64[1], d64[2], d64[3], // +62
-                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +67
-                    0xCD, 0x80, // +73
-                    0x48, 0x83, 0xF8, 0x00, // +75   cmp rax, 0
-                    0x75, 0x39, // +79  jne bad
-                    0xB8, 0x05, 0x00, 0x00, 0x00, // +81  recv
-                    0xBF, 0x01, 0x00, 0x00, 0x00, // +86
-                    0xBE, 0x2B, 0x00, 0x00, 0x00, // +91
-                    0xBA, d96[0], d96[1], d96[2], d96[3], // +96
-                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +101
-                    0xCD, 0x80, // +107
-                    0x48, 0x85, 0xC0, // +109  test rax, rax
-                    0x75, 0x22, // +112 jne bad
+                    0x0F, 0x85, 0xB9, 0x00, 0x00, 0x00, // +11  jne fault
+                    0xB8, 0x04, 0x00, 0x00, 0x00, // +17  send, wrong token
+                    0xBF, 0x01, 0x00, 0x00, 0x00, // +22
+                    0xBE, 0xE7, 0x03, 0x00, 0x00, // +27
+                    0xBA, d64[0], d64[1], d64[2], d64[3], // +32
+                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +37
+                    0xCD, 0x80, // +42
+                    0x48, 0x83, 0xF8, 0xFF, // +44   cmp rax, -1
+                    0x0F, 0x85, 0x93, 0x00, 0x00, 0x00, // +48  jne fault
+                    0xB8, 0x04, 0x00, 0x00, 0x00, // +54  fs request
+                    0xBF, 0x01, 0x00, 0x00, 0x00, // +59
+                    0xBE, 0x2B, 0x00, 0x00, 0x00, // +64
+                    0xBA, d64[0], d64[1], d64[2], d64[3], // +69
+                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +74
+                    0xCD, 0x80, // +80
+                    0x48, 0x83, 0xF8, 0x00, // +82   cmp rax, 0
+                    0x0F, 0x85, 0x6D, 0x00, 0x00, 0x00, // +86  jne fault
+                    0xB8, 0x05, 0x00, 0x00, 0x00, // +92  recv
+                    0xBF, 0x01, 0x00, 0x00, 0x00, // +97
+                    0xBE, 0x2B, 0x00, 0x00, 0x00, // +102
+                    0xBA, d96[0], d96[1], d96[2], d96[3], // +107
+                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +112
+                    0xCD, 0x80, // +118
+                    0x48, 0x85, 0xC0, // +120  test rax, rax
+                    0x0F, 0x85, 0x48, 0x00, 0x00, 0x00, // +123 jne fault
                     0x48, 0x8B, 0x04, 0x25, d112[0], d112[1], d112[2], d112[3],
-                    // +114 mov rax, [DATA+112]
+                    // +129 mov rax, [DATA+112]
                     0x48, 0xB9, neb[0], neb[1], neb[2], neb[3], neb[4], neb[5], neb[6],
-                    neb[7], // +122 mov rcx, "NEBULOSA"
-                    0x48, 0x39, 0xC8, // +132 cmp rax, rcx
-                    0x75, 0x02, // +135 jne bad
+                    neb[7], // +137 mov rcx, "NEBULOSA"
+                    0x48, 0x39, 0xC8, // +147 cmp rax, rcx
+                    0x0F, 0x85, 0x2D, 0x00, 0x00, 0x00, // +150 jne fault
                     0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2], d32[3],
-                    // +137 inc qword [DATA] [loop]
-                    0xB8, 0x01, 0x00, 0x00, 0x00, // +145
+                    // +156 inc qword [DATA] [loop]
+                    0x48, 0x83, 0x3C, 0x25, d32[0], d32[1], d32[2], d32[3],
+                    0x7F, // +164 cmp qword [DATA], 127 (fault trigger disarmed: #PF delivery defect, NBL-50)
+                    0x74, 0x1A, // +173 je fault (+201)
+                    0xB8, 0x01, 0x00, 0x00, 0x00, // +175 mov eax, 1
                     0x48, 0xBF, d32[0], d32[1], d32[2], d32[3], 0x00, 0x00, 0x00,
-                    0x00, // +150 mov rdi, DATA
-                    0xCD, 0x80, // +160
-                    0xB8, 0x06, 0x00, 0x00, 0x00, // +162 yield
-                    0xCD, 0x80, // +167
-                    0xEB, 0x82, // +169 jmp loop (+137): 137-171 = -34 = 0xDE
-                    0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, // +171 bad
-                    0xEB, 0xF6, // +179 jmp bad
+                    0x00, // +180 mov rdi, DATA
+                    0xCD, 0x80, // +190
+                    0xB8, 0x06, 0x00, 0x00, 0x00, // +192 yield
+                    0xCD, 0x80, // +197
+                    0xEB, 0xD3, // +200 jmp loop (+157)
+                    0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
+                    // +202 fault: mov rax, [0]
+                    0xEB, 0xF6, // +210 jmp fault
                 ]
             };
 

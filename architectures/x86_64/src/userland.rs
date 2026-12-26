@@ -460,12 +460,50 @@ fn terminate_to_kernel(regs: &mut SyscallRegs) {
     // regs; RSP0 stack is exclusively ours in the handler.
     unsafe {
         let frame = (regs as *const SyscallRegs).byte_add(72) as *mut u64;
+        write_kernel_frame(frame);
+    }
+}
+
+/// Rewrites a CPU-pushed iretq frame `[RIP, CS, RFLAGS, RSP, SS]` at `frame`
+/// to land in the kernel tail (`x86_64_user_resume`).
+///
+/// # Safety
+/// `frame` must point at a live iretq frame on a kernel stack exclusively
+/// owned by the caller (RSP0 in the dispatcher, or the fault frame in the
+/// page-fault handler).
+unsafe fn write_kernel_frame(frame: *mut u64) {
+    // SAFETY: per the contract above; five volatile word writes.
+    unsafe {
         frame.write_volatile(x86_64_user_resume as *const () as u64);
         frame.add(1).write_volatile(KERNEL_CS);
         frame.add(2).write_volatile(0x2); // RFLAGS, IF=0
         let resume_top = VirtAddr::from_ptr(core::ptr::addr_of!(RESUME_STACK)) + 4096u64;
         frame.add(3).write_volatile(resume_top.as_u64());
         frame.add(4).write_volatile(KERNEL_SS);
+    }
+}
+
+/// Handles a ring-3 page fault (NBL-49): logs the fault (process, RIP, CR2)
+/// and rewrites the CPU frame to land in the kernel tail, containing the
+/// fault instead of panicking the kernel. Returns true when the OTHER
+/// process completed its write quota (controlled termination = success).
+///
+/// # Safety
+/// `frame` must point at the faulting iretq frame (see write_kernel_frame).
+pub unsafe fn handle_user_fault(frame: *mut u64, rip: u64, cr2: u64) -> bool {
+    // SAFETY: statics, single-core, IF=0 in the fault handler.
+    unsafe {
+        let cur = *core::ptr::addr_of!(PROC_CURRENT);
+        let other = 1 - cur;
+        let counts = core::ptr::addr_of_mut!(PROC_WRITE_COUNTS).as_mut().unwrap();
+        let mut port = serial::serial();
+        let _ = writeln!(
+            port,
+            "[fault] proc {} page fault (rip={rip:#x} cr2={cr2:#x}) - process terminated",
+            if cur == 0 { "A" } else { "B" }
+        );
+        write_kernel_frame(frame);
+        counts[other] >= 3
     }
 }
 
