@@ -1,6 +1,6 @@
 # Plan maestro — Nebulosa OS
 
-**Fecha:** 2026-12-17 - **Fase actual:** 11 (Servicios e IPC - segun roadmap; epica por crear; fases 2-10 cerradas, evidencia en Jira y CHANGELOG)
+**Fecha:** 2026-12-26 - **Fase actual:** 12 (Seguridad y aislamiento - segun roadmap; epica por crear; fases 2-11 cerradas, evidencia en Jira y CHANGELOG)
 **Orquestación:** OpenCode (ECC como metodología) · **PM:** Jira · **Código:** GitHub
 
 ## 1. Misión y alcance
