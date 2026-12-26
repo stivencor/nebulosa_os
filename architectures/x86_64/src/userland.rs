@@ -40,6 +40,10 @@ static mut RSP0_STACK: AlignedStack<KERNEL_STACK_SIZE> = AlignedStack([0; KERNEL
 /// Kernel landing stack for the rewritten exit frame (`x86_64_user_resume`).
 static mut RESUME_STACK: AlignedStack<4096> = AlignedStack([0; 4096]);
 
+/// Dedicated IST stack for the double-fault handler (NBL-45): guarantees the
+/// #DF entry runs even when the faulting context has a broken stack.
+static mut DF_STACK: AlignedStack<4096> = AlignedStack([0; 4096]);
+
 // Both must outlive every use: `GlobalDescriptorTable::load` takes &'static.
 static mut GDT: Option<GlobalDescriptorTable> = None;
 static mut TSS: Option<TaskStateSegment> = None;
@@ -71,6 +75,8 @@ pub fn init() -> UserSelectors {
             VirtAddr::from_ptr(core::ptr::addr_of!(RSP0_STACK)) + KERNEL_STACK_SIZE as u64;
         let mut tss = TaskStateSegment::new();
         tss.privilege_stack_table[0] = rsp0_top;
+        // NBL-45: IST[0] backs the #DF handler (see interrupts.rs).
+        tss.interrupt_stack_table[0] = VirtAddr::from_ptr(core::ptr::addr_of!(DF_STACK)) + 4096u64;
         TSS = Some(tss);
         let tss_ref: &TaskStateSegment = (&*core::ptr::addr_of!(TSS)).as_ref().unwrap();
 
@@ -180,14 +186,71 @@ const NR_IPC_RECV: u64 = 5;
 const SYSCALL_ERR: u64 = u64::MAX;
 
 /// Kernel-side IPC endpoints (NBL-44). Static, no alloc: the table owns
-/// fixed-capacity rings; `ipc_init` creates the smoke's endpoint.
+/// fixed-capacity rings; `ipc_init` creates the smoke's endpoint and the
+/// fs service's endpoint (NBL-45).
 static mut IPC_TABLE: IpcTable = IpcTable::new();
 
-/// Creates the boot smoke's endpoint: id 0 guarded by token 42.
+/// The fs service endpoint (NBL-45): requests [op, name..] in, responses
+/// [status, len, content..] out, both guarded by FS_TOKEN.
+const FS_EP: usize = 1;
+const FS_TOKEN: u64 = 43;
+const FS_OP_READ: u64 = 1;
+
+/// FS service read callback registered by the kernel: (name, buf) -> bytes.
+pub type FsReadFn = fn(&str, &mut [u8]) -> Result<usize, ()>;
+static mut FS_SERVICE: Option<FsReadFn> = None;
+
+/// Registers the fs service's read backend (the kernel ramfs).
+pub fn set_fs_service(f: FsReadFn) {
+    // SAFETY: static mut, single-core boot, called before userspace exists.
+    unsafe { core::ptr::addr_of_mut!(FS_SERVICE).write(Some(f)) };
+}
+
+/// Creates the IPC endpoints: 0 = generic smoke (token 42), 1 = fs service.
 pub fn ipc_init() {
     // SAFETY: static mut, single-core boot, called before userspace exists.
     let t = unsafe { core::ptr::addr_of_mut!(IPC_TABLE).as_mut().expect("ipc") };
     t.create(0, 42).expect("ipc endpoint 0");
+    t.create(FS_EP, FS_TOKEN).expect("ipc endpoint 1");
+}
+
+/// The fs service (NBL-45): pops the request the client just queued on the
+/// service endpoint and queues the response in its place. Synchronous v1 —
+/// the service runs inline in the client's send; it moves to a userspace
+/// process with the multi-process model.
+fn fs_service(t: &mut IpcTable, req: Msg) {
+    // The request is present: this runs right after a successful send.
+    let _ = t.recv(FS_EP, FS_TOKEN);
+    let mut rsp: Msg = [0; MSG_WORDS];
+    if req[0] == FS_OP_READ {
+        // The name is 24 bytes packed into words 1..4, NUL-trimmed.
+        let mut name = [0u8; 24];
+        for (i, w) in req[1..4].iter().enumerate() {
+            name[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        let name = core::str::from_utf8(&name[..end]).unwrap_or("");
+        let mut buf = [0u8; 16];
+        let f = unsafe { core::ptr::addr_of!(FS_SERVICE).read() };
+        match f.and_then(|f| f(name, &mut buf).ok()) {
+            Some(n) => {
+                rsp[0] = 0; // ok
+                rsp[1] = n as u64;
+                rsp[2] = u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
+                rsp[3] = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
+            }
+            None => rsp[0] = 2, // not found / backend error
+        }
+    } else {
+        rsp[0] = 1; // unsupported op
+    }
+    let mut port = serial::serial();
+    let _ = writeln!(
+        port,
+        "[fssvc] op={} name-read -> status={} len={}",
+        req[0], rsp[0], rsp[1]
+    );
+    let _ = t.send(FS_EP, FS_TOKEN, rsp);
 }
 
 /// IPC syscall body (args: rdi=ep id, rsi=token, rdx=user buf, r10=words).
@@ -229,6 +292,11 @@ fn ipc_syscall(regs: &SyscallRegs, recv: bool) -> u64 {
         }
         match t.send(ep, token, msg) {
             Ok(()) => {
+                if ep == FS_EP {
+                    // The fs service consumes the request and queues the
+                    // response before the client's recv.
+                    fs_service(t, msg);
+                }
                 let mut port = serial::serial();
                 let _ = writeln!(port, "[ipc] send ep={ep} msg={msg:?}");
                 0

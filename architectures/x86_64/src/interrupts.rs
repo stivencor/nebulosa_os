@@ -17,6 +17,13 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     idt.page_fault.set_handler_fn(page_fault_handler);
     idt.general_protection_fault
         .set_handler_fn(general_protection_fault_handler);
+    idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
+    // SAFETY: the double-fault handler must not fault; it logs and exits.
+    unsafe {
+        idt.double_fault
+            .set_handler_fn(double_fault_handler)
+            .set_stack_index(0);
+    }
     // IRQ0 (remapped to vector 32): the PIT tick / LAPIC timer.
     idt[crate::timer::TIMER_VECTOR as u8].set_handler_fn(timer_handler);
     // IRQ1 (routed by the IO-APIC, NBL-36): the PS/2 keyboard.
@@ -38,6 +45,29 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
 
 extern "x86-interrupt" fn spurious_handler(_f: InterruptStackFrame) {
     // Spurious LAPIC interrupt: acknowledged by the CPU itself, no EOI.
+}
+
+extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
+    let _ = writeln!(
+        serial(),
+        "[fatal] invalid opcode at {:#?}",
+        stack_frame.instruction_pointer
+    );
+    crate::exit_qemu(crate::QemuExitCode::Failed);
+}
+
+// SAFETY: registered on its own IST stack (index 0) so a faulting handler
+// context cannot turn the #DF into a triple fault.
+extern "x86-interrupt" fn double_fault_handler(
+    stack_frame: InterruptStackFrame,
+    error_code: u64,
+) -> ! {
+    let _ = writeln!(
+        serial(),
+        "[fatal] DOUBLE FAULT at {:#?} (error code {error_code:#x})",
+        stack_frame.instruction_pointer
+    );
+    crate::exit_qemu(crate::QemuExitCode::Failed);
 }
 
 extern "x86-interrupt" fn timer_handler(_stack_frame: InterruptStackFrame) {
