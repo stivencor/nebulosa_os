@@ -12,4 +12,5 @@ pub mod console;
 pub mod frame;
 pub mod heap;
 pub mod input;
+pub mod ipc;
 pub mod time;

@@ -20,6 +20,7 @@
 use crate::serial;
 use core::arch::asm;
 use core::fmt::Write;
+use hal::ipc::{IpcTable, Msg, MSG_WORDS};
 use x86_64::instructions::segmentation::{Segment, CS, DS, ES, SS};
 use x86_64::instructions::tables::load_tss;
 use x86_64::registers::control::{Cr4, Cr4Flags};
@@ -169,12 +170,77 @@ struct SyscallRegs {
     r11: u64,
 }
 
-/// Syscall numbers (v1 table — NBL-43).
+/// Syscall numbers (v1 table — NBL-43/NBL-44).
 const NR_WRITE: u64 = 1;
 const NR_GET_TICKS: u64 = 2;
 const NR_EXIT: u64 = 3;
+const NR_IPC_SEND: u64 = 4;
+const NR_IPC_RECV: u64 = 5;
 /// Return value for unimplemented syscalls (controlled error, no panic).
 const SYSCALL_ERR: u64 = u64::MAX;
+
+/// Kernel-side IPC endpoints (NBL-44). Static, no alloc: the table owns
+/// fixed-capacity rings; `ipc_init` creates the smoke's endpoint.
+static mut IPC_TABLE: IpcTable = IpcTable::new();
+
+/// Creates the boot smoke's endpoint: id 0 guarded by token 42.
+pub fn ipc_init() {
+    // SAFETY: static mut, single-core boot, called before userspace exists.
+    let t = unsafe { core::ptr::addr_of_mut!(IPC_TABLE).as_mut().expect("ipc") };
+    t.create(0, 42).expect("ipc endpoint 0");
+}
+
+/// IPC syscall body (args: rdi=ep id, rsi=token, rdx=user buf, r10=words).
+/// Returns 0 on success, SYSCALL_ERR on any denial (controlled error).
+fn ipc_syscall(regs: &SyscallRegs, recv: bool) -> u64 {
+    let ep = regs.rdi as usize;
+    let token = regs.rsi;
+    let ptr = regs.rdx;
+    let words = regs.r10 as usize;
+    if words != MSG_WORDS || !is_user_ptr(ptr, (words * 8) as u64) {
+        return SYSCALL_ERR;
+    }
+    // SAFETY: static mut, single-core boot, IF=0 in the dispatcher.
+    let t = unsafe { core::ptr::addr_of_mut!(IPC_TABLE).as_mut().expect("ipc") };
+    if recv {
+        match t.recv(ep, token) {
+            Ok(m) => {
+                // SAFETY: user-range pointer, mapped in the process tables.
+                let dst = ptr as *mut u64;
+                for (i, w) in m.iter().enumerate() {
+                    unsafe { dst.add(i).write_volatile(*w) };
+                }
+                let mut port = serial::serial();
+                let _ = writeln!(port, "[ipc] recv ep={ep} msg={m:?}");
+                0
+            }
+            Err(e) => {
+                let mut port = serial::serial();
+                let _ = writeln!(port, "[ipc] recv ep={ep} DENIED: {e:?}");
+                SYSCALL_ERR
+            }
+        }
+    } else {
+        let mut msg: Msg = [0; MSG_WORDS];
+        // SAFETY: user-range pointer, mapped in the process tables.
+        let src = ptr as *const u64;
+        for (i, w) in msg.iter_mut().enumerate() {
+            *w = unsafe { src.add(i).read_volatile() };
+        }
+        match t.send(ep, token, msg) {
+            Ok(()) => {
+                let mut port = serial::serial();
+                let _ = writeln!(port, "[ipc] send ep={ep} msg={msg:?}");
+                0
+            }
+            Err(e) => {
+                let mut port = serial::serial();
+                let _ = writeln!(port, "[ipc] send ep={ep} DENIED: {e:?}");
+                SYSCALL_ERR
+            }
+        }
+    }
+}
 
 /// Validates that a user pointer falls within the user VA range (below the
 /// kernel half). The page tables provide the real security; this check is
@@ -230,6 +296,14 @@ extern "C" fn syscall_dispatch(regs: &mut SyscallRegs) {
         }
         NR_GET_TICKS => {
             set_return(regs, crate::timer::ticks());
+        }
+        NR_IPC_SEND => {
+            let r = ipc_syscall(regs, false);
+            set_return(regs, r);
+        }
+        NR_IPC_RECV => {
+            let r = ipc_syscall(regs, true);
+            set_return(regs, r);
         }
         NR_EXIT => {
             terminate_to_kernel(regs);
