@@ -121,9 +121,38 @@ extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame)
 }
 
 extern "x86-interrupt" fn page_fault_handler(
-    stack_frame: InterruptStackFrame,
+    mut stack_frame: InterruptStackFrame,
     error_code: PageFaultErrorCode,
 ) {
+    // NBL-49: a ring-3 fault is contained - logged with the process id and
+    // the fault address, then the CPU frame is rewritten to land in the
+    // kernel tail (which restores the boot space and ends the smoke).
+    let user_fault = stack_frame.code_segment.0 & 0b11 == 0b11;
+    if user_fault {
+        let cr2 = x86_64::registers::control::Cr2::read()
+            .map(|v| v.as_u64())
+            .unwrap_or(0);
+        let rip = stack_frame.instruction_pointer.as_u64();
+        // SAFETY: from_mut points at the frame start (RIP, CS, RFLAGS, RSP,
+        // SS) on the kernel stack the handler runs on; nobody else touches
+        // it before the iretq.
+        let ok = unsafe {
+            crate::userland::handle_user_fault(
+                core::ptr::from_mut(&mut stack_frame) as *mut u64,
+                rip,
+                cr2,
+            )
+        };
+        if !ok {
+            let _ = writeln!(
+                serial(),
+                "[fatal] unexpected user fault (other process incomplete)"
+            );
+            crate::exit_qemu(crate::QemuExitCode::Failed);
+        }
+        // The rewritten frame's iretq lands in user_smoke_after (Success).
+        return;
+    }
     let _ = writeln!(
         serial(),
         "[fatal] page fault at {:#?} (causes: {error_code:?}); cr2 = {:?}",
