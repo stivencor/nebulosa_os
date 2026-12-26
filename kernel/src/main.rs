@@ -53,6 +53,11 @@ const MAX_REGIONS: usize = 256;
 #[cfg(target_arch = "x86_64")]
 static mut AHCI_FRAMES: [u64; 4] = [0; 4];
 
+/// NBL-40: the kernel ramfs. Module-level (NBL-45) so the fs service
+/// callback can serve its files to ring-3 clients over IPC.
+#[cfg(target_arch = "x86_64")]
+static mut FS: nebulosa_fs::RamFs = nebulosa_fs::RamFs::new();
+
 fn map_region_type(t: u64) -> MemoryRegionType {
     match t {
         limine::memmap::MEMMAP_USABLE => MemoryRegionType::Usable,
@@ -1092,7 +1097,6 @@ fn kernel_main<W: Write>(port: &mut W) {
         // Runs before the user smoke (which ends the boot).
         {
             use nebulosa_fs::Filesystem;
-            static mut FS: nebulosa_fs::RamFs = nebulosa_fs::RamFs::new();
             // SAFETY: static mut, single-core boot smoke (IRQ1 may fire but
             // never touches the filesystem).
             let fs = unsafe { core::ptr::addr_of_mut!(FS).as_mut().expect("fs") };
@@ -1118,6 +1122,13 @@ fn kernel_main<W: Write>(port: &mut W) {
                 rn,
                 fs.file_count()
             );
+            // NBL-45: register the ramfs as the IPC fs service's backend.
+            nebulosa_x86_64::userland::set_fs_service(|name, buf| {
+                // SAFETY: static mut, single-core boot; registered once
+                // before userspace exists, read-only afterwards.
+                let fs = unsafe { core::ptr::addr_of_mut!(FS).as_mut().expect("fs") };
+                fs.read(name, buf).map_err(|_| ())
+            });
         }
 
         // ---- [fat32] NBL-41 smoke (x86_64): FAT32 read-only over the AHCI
@@ -1192,56 +1203,65 @@ fn kernel_main<W: Write>(port: &mut W) {
             // bad:                       @ +48
             //   mov rax, [0]             @ +48   (48 8B 04 25 00000000)
             //   jmp bad                  @ +56   (EB F6)
-            const PAYLOAD: [u64; 4] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
-            static USER_CODE: [u8; 170] = {
+            static USER_CODE: [u8; 200] = {
                 let d32 = (USER_DATA_VA as u32).to_le_bytes();
-                let d32b = ((USER_DATA_VA + 32) as u32).to_le_bytes();
-                let w0 = (PAYLOAD[0] as u32).to_le_bytes();
+                let d64 = ((USER_DATA_VA + 64) as u32).to_le_bytes();
+                let d96 = ((USER_DATA_VA + 96) as u32).to_le_bytes();
+                let d112 = ((USER_DATA_VA + 112) as u32).to_le_bytes();
+                let neb = 0x41534F4C5542454E_u64.to_le_bytes(); // "NEBULOSA"
                 [
                     0xB8, 0x63, 0x00, 0x00, 0x00, // +0   mov eax, 99
-                    0xCD, 0x80, // +5   int 0x80 → error in rax
+                    0xCD, 0x80, // +5   int 0x80: error in rax
                     0x48, 0x83, 0xF8, 0xFF, // +7   cmp rax, -1
-                    0x0F, 0x85, 0x8F, 0x00, 0x00, 0x00, // +11  jne bad (+160)
-                    // denial: ipc_send(ep=1, token=999) — endpoint never created
+                    0x0F, 0x85, 0xAD, 0x00, 0x00, 0x00, // +11  jne bad (+190)
+                    // denial: ipc_send(ep=1, token=999) - wrong token is denied
                     0xB8, 0x04, 0x00, 0x00, 0x00, // +17  mov eax, 4 (send)
                     0xBF, 0x01, 0x00, 0x00, 0x00, // +22  mov edi, 1
-                    0xBE, 0xE7, 0x03, 0x00, 0x00, // +27  mov esi, 999 (wrong token)
-                    0xCD, 0x80, // +32  int 0x80 → DENIED
+                    0xBE, 0xE7, 0x03, 0x00, 0x00, // +27  mov esi, 999
+                    0xCD, 0x80, // +32  int 0x80: DENIED
                     0x48, 0x83, 0xF8, 0xFF, // +34  cmp rax, -1
-                    0x0F, 0x85, 0x74, 0x00, 0x00, 0x00, // +38  jne bad
-                    // send: ipc_send(ep=0, token=42, DATA, 4 words)
+                    0x0F, 0x85, 0x92, 0x00, 0x00, 0x00, // +38  jne bad
+                    // fs request: ipc_send(ep=1, token=43, DATA+64, 4 words)
                     0xB8, 0x04, 0x00, 0x00, 0x00, // +44  mov eax, 4
-                    0x31, 0xFF, // +49  xor edi, edi (ep 0)
-                    0xBE, 0x2A, 0x00, 0x00, 0x00, // +51  mov esi, 42
-                    0xBA, d32[0], d32[1], d32[2], d32[3], // +56  mov edx, DATA
-                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +61  mov r10d, 4
-                    0xCD, 0x80, // +67  int 0x80 → queued
-                    0x48, 0x83, 0xF8, 0x00, // +69  cmp rax, 0 (success)
-                    0x0F, 0x85, 0x51, 0x00, 0x00, 0x00, // +73  jne bad
-                    // recv: ipc_recv(ep=0, token=42, DATA+32, 4 words)
-                    0xB8, 0x05, 0x00, 0x00, 0x00, // +79  mov eax, 5
-                    0x31, 0xFF, // +84  xor edi, edi
-                    0xBE, 0x2A, 0x00, 0x00, 0x00, // +86  mov esi, 42
-                    0xBA, d32b[0], d32b[1], d32b[2], d32b[3], // +91  mov edx, DATA+32
-                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +96  mov r10d, 4
-                    0xCD, 0x80, // +102 int 0x80 → dequeued into DATA+32
-                    0x48, 0x85, 0xC0, // +104 test rax, rax
-                    0x0F, 0x85, 0x2F, 0x00, 0x00, 0x00, // +107 jne bad
-                    // verify the first received word matches the payload
-                    0x48, 0x8B, 0x04, 0x25, d32b[0], d32b[1], d32b[2],
-                    d32b[3], // +113 mov rax, [DATA+32]
-                    0x48, 0x3D, w0[0], w0[1], w0[2], w0[3], // +121 cmp rax, PAYLOAD[0]
-                    0x0F, 0x85, 0x1B, 0x00, 0x00, 0x00, // +127 jne bad
+                    0xBF, 0x01, 0x00, 0x00, 0x00, // +49  mov edi, 1
+                    0xBE, 0x2B, 0x00, 0x00, 0x00, // +54  mov esi, 43
+                    0xBA, d64[0], d64[1], d64[2], d64[3], // +59  mov edx, DATA+64
+                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +64  mov r10d, 4
+                    0xCD, 0x80, // +70  int 0x80: served inline
+                    0x48, 0x83, 0xF8, 0x00, // +72  cmp rax, 0 (success)
+                    0x0F, 0x85, 0x6C, 0x00, 0x00, 0x00, // +76  jne bad
+                    // fs response: ipc_recv(ep=1, token=43, DATA+96, 4 words)
+                    0xB8, 0x05, 0x00, 0x00, 0x00, // +82  mov eax, 5
+                    0xBF, 0x01, 0x00, 0x00, 0x00, // +87  mov edi, 1
+                    0xBE, 0x2B, 0x00, 0x00, 0x00, // +92  mov esi, 43
+                    0xBA, d96[0], d96[1], d96[2], d96[3], // +97  mov edx, DATA+96
+                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +102 mov r10d, 4
+                    0xCD, 0x80, // +108 int 0x80: response into DATA+96
+                    0x48, 0x85, 0xC0, // +110 test rax, rax
+                    0x0F, 0x85, 0x47, 0x00, 0x00, 0x00, // +113 jne bad
+                    // verify the response status word is 0 (ok)
+                    0x48, 0x8B, 0x04, 0x25, d96[0], d96[1], d96[2], d96[3],
+                    // +119 mov rax, [DATA+96]
+                    0x48, 0x85, 0xC0, // +127 test rax, rax
+                    0x0F, 0x85, 0x36, 0x00, 0x00, 0x00, // +130 jne bad
+                    // verify the first content word == "NEBULOSA"
+                    0x48, 0x8B, 0x04, 0x25, d112[0], d112[1], d112[2], d112[3],
+                    // +136 mov rax, [DATA+112] (content word 0)
+                    0x48, 0xB9, neb[0], neb[1], neb[2], neb[3], neb[4], neb[5], neb[6],
+                    neb[7], // +144 mov rcx, "NEBULOSA"
+                    0x48, 0x39, 0xC8, // +154 cmp rax, rcx
+                    0x0F, 0x85, 0x1B, 0x00, 0x00, 0x00, // +157 jne bad (+190)
                     // write loop (proves the process keeps working after IPC)
-                    0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2],
-                    d32[3], // +133 inc qword [DATA] [loop]
-                    0xB8, 0x01, 0x00, 0x00, 0x00, // +141 mov eax, 1
+                    0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2], d32[3],
+                    // +163 inc qword [DATA] [loop]
+                    0xB8, 0x01, 0x00, 0x00, 0x00, // +171 mov eax, 1
                     0x48, 0xBF, d32[0], d32[1], d32[2], d32[3], 0x00, 0x00, 0x00,
-                    0x00, // +146 mov rdi, DATA
-                    0xCD, 0x80, // +156 int 0x80 (write)
-                    0xEB, 0xE5, // +158 jmp loop (+133)
-                    0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, // +160 bad: mov rax, [0]
-                    0xEB, 0xF6, // +168 jmp bad
+                    0x00, // +176 mov rdi, DATA
+                    0xCD, 0x80, // +186 int 0x80 (write)
+                    0xEB, 0xE5, // +188 jmp loop (+163)
+                    0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
+                    // +190 bad: mov rax, [0]
+                    0xEB, 0xF6, // +198 jmp bad
                 ]
             };
 
@@ -1262,12 +1282,13 @@ fn kernel_main<W: Write>(port: &mut W) {
                 let _ = writeln!(port, "[user] FAIL: map code: {e:?}");
                 nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
             }
-            // Data page: +0..32 = the payload the user sends through IPC,
-            // +32..64 = the recv target (zeroed).
-            let mut data_page = [0u8; 64];
-            for (i, w) in PAYLOAD.iter().enumerate() {
-                data_page[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
-            }
+            // Data page: +0 = write counter, +64..96 = the fs request
+            // [op=1, "hello.tx", "t", 0], +96..128 = the response area.
+            let mut data_page = [0u8; 128];
+            data_page[64..72].copy_from_slice(&1u64.to_le_bytes());
+            let name = b"hello.txt";
+            data_page[72..80].copy_from_slice(&name[0..8]);
+            data_page[80] = name[8];
             if let Err(e) =
                 proc.map_user_bytes(hhdm_offset, USER_DATA_VA, &data_page, false, &mut frames)
             {
