@@ -1181,132 +1181,200 @@ fn kernel_main<W: Write>(port: &mut W) {
             );
         }
 
-        // ---- [user] NBL-44 smoke (x86_64): syscalls v1 + IPC endpoints.
-        // Phase 1: unknown nr (99) returns a controlled error (u64::MAX).
-        // Phase 2: ipc_send to a never-created endpoint with a wrong token
-        // is DENIED. Phase 3: ipc_send(ep 0, token 42) queues the payload
-        // and ipc_recv reads it back; the user verifies word 0. Phase 4:
-        // the write loop proves the process keeps working. After 3 writes
-        // the dispatcher rewrites the return frame and the kernel regains
-        // control (userland::user_smoke_after prints [ready] and exits) —
-        // so this call never returns.
+        // ---- [procs] NBL-46 smoke (x86_64): two ring-3 processes with
+        // cooperative yield switching. Process A loops write+yield; process
+        // B first validates the controlled-error path (nr=99), the wrong
+        // token denial and an fs request over endpoint 1 (content verified
+        // in ring 3), then loops write+yield. The dispatcher terminates the
+        // smoke once BOTH processes wrote 3 times (if B never runs, the
+        // boot times out = failure). After the termination the kernel tail
+        // restores the boot address space and exits.
         {
             const USER_CODE_VA: u64 = 0x4000_0000;
             const USER_DATA_VA: u64 = 0x4000_1000;
             const USER_STACK_VA: u64 = 0x4000_2000;
-            // loop:                      @ +21
-            //   inc qword [DATA]         @ +21   (48 FF 04 25 disp32)
-            //   mov eax, 1               @ +29   (B8 01 00 00 00)
-            //   mov rdi, DATA            @ +34   (48 BF disp64)
-            //   int 0x80                 @ +44   (CD 80)
-            //   jmp loop                 @ +46   (EB D5)
-            // bad:                       @ +48
-            //   mov rax, [0]             @ +48   (48 8B 04 25 00000000)
-            //   jmp bad                  @ +56   (EB F6)
-            static USER_CODE: [u8; 200] = {
+            // Process A: write+yield loop.
+            // +0   inc qword [DATA]        (8)
+            // +8   mov eax, 1              (5)
+            // +13  mov rdi, DATA           (10)
+            // +23  int 0x80                (2)
+            // +25  mov eax, 6 (yield)      (5)
+            // +30  int 0x80                (2)
+            // +32  jmp loop                (2)
+            static USER_CODE_A: [u8; 34] = {
+                let d32 = (USER_DATA_VA as u32).to_le_bytes();
+                [
+                    0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2], d32[3], 0xB8, 0x01, 0x00, 0x00,
+                    0x00, 0x48, 0xBF, d32[0], d32[1], d32[2], d32[3], 0x00, 0x00, 0x00, 0x00, 0xCD,
+                    0x80, 0xB8, 0x06, 0x00, 0x00, 0x00, 0xCD, 0x80, 0xEB, 0xDE,
+                ]
+            };
+            // Process B: checks + fs request + write+yield loop.
+            // +0   mov eax, 99             (5)   unknown nr
+            // +5   int 0x80                (2)
+            // +7   cmp rax, -1             (4)
+            // +11  jne bad                 (2)
+            // +13  mov eax, 4 (send)       (5)   wrong token -> denied
+            // +18  mov edi, 1              (5)
+            // +23  mov esi, 999            (5)
+            // +28  mov edx, DATA+64        (5)
+            // +33  mov r10d, 4             (6)
+            // +39  int 0x80                (2)
+            // +41  cmp rax, -1             (4)
+            // +45  jne bad                 (2)
+            // +47  mov eax, 4 (send)       (5)   fs request
+            // +52  mov edi, 1              (5)
+            // +57  mov esi, 43             (5)
+            // +62  mov edx, DATA+64        (5)
+            // +67  mov r10d, 4             (6)
+            // +73  int 0x80                (2)
+            // +75  cmp rax, 0              (4)
+            // +79  jne bad                 (2)
+            // +81  mov eax, 5 (recv)       (5)
+            // +86  mov edi, 1              (5)
+            // +91  mov esi, 43             (5)
+            // +96  mov edx, DATA+96        (5)
+            // +101 mov r10d, 4             (6)
+            // +107 int 0x80                (2)
+            // +109 test rax, rax           (3)
+            // +112 jne bad                 (2)
+            // +114 mov rax, [DATA+112]     (8)   content word
+            // +122 mov rcx, "NEBULOSA"     (10)
+            // +132 cmp rax, rcx            (3)
+            // +135 jne bad                 (2)
+            // +137 inc qword [DATA]        (8)   [loop]
+            // +145 mov eax, 1              (5)
+            // +150 mov rdi, DATA           (10)
+            // +160 int 0x80                (2)
+            // +162 mov eax, 6              (5)
+            // +167 int 0x80 (yield)        (2)
+            // +169 jmp loop                (2)
+            // bad @ +171
+            // +171 mov rax, [0]            (8)
+            // +179 jmp bad                 (2)
+            static USER_CODE_B: [u8; 181] = {
                 let d32 = (USER_DATA_VA as u32).to_le_bytes();
                 let d64 = ((USER_DATA_VA + 64) as u32).to_le_bytes();
                 let d96 = ((USER_DATA_VA + 96) as u32).to_le_bytes();
                 let d112 = ((USER_DATA_VA + 112) as u32).to_le_bytes();
                 let neb = 0x41534F4C5542454E_u64.to_le_bytes(); // "NEBULOSA"
                 [
-                    0xB8, 0x63, 0x00, 0x00, 0x00, // +0   mov eax, 99
-                    0xCD, 0x80, // +5   int 0x80: error in rax
+                    0xB8, 0x63, 0x00, 0x00, 0x00, // +0
+                    0xCD, 0x80, // +5
                     0x48, 0x83, 0xF8, 0xFF, // +7   cmp rax, -1
-                    0x0F, 0x85, 0xAD, 0x00, 0x00, 0x00, // +11  jne bad (+190)
-                    // denial: ipc_send(ep=1, token=999) - wrong token is denied
-                    0xB8, 0x04, 0x00, 0x00, 0x00, // +17  mov eax, 4 (send)
-                    0xBF, 0x01, 0x00, 0x00, 0x00, // +22  mov edi, 1
-                    0xBE, 0xE7, 0x03, 0x00, 0x00, // +27  mov esi, 999
-                    0xCD, 0x80, // +32  int 0x80: DENIED
-                    0x48, 0x83, 0xF8, 0xFF, // +34  cmp rax, -1
-                    0x0F, 0x85, 0x92, 0x00, 0x00, 0x00, // +38  jne bad
-                    // fs request: ipc_send(ep=1, token=43, DATA+64, 4 words)
-                    0xB8, 0x04, 0x00, 0x00, 0x00, // +44  mov eax, 4
-                    0xBF, 0x01, 0x00, 0x00, 0x00, // +49  mov edi, 1
-                    0xBE, 0x2B, 0x00, 0x00, 0x00, // +54  mov esi, 43
-                    0xBA, d64[0], d64[1], d64[2], d64[3], // +59  mov edx, DATA+64
-                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +64  mov r10d, 4
-                    0xCD, 0x80, // +70  int 0x80: served inline
-                    0x48, 0x83, 0xF8, 0x00, // +72  cmp rax, 0 (success)
-                    0x0F, 0x85, 0x6C, 0x00, 0x00, 0x00, // +76  jne bad
-                    // fs response: ipc_recv(ep=1, token=43, DATA+96, 4 words)
-                    0xB8, 0x05, 0x00, 0x00, 0x00, // +82  mov eax, 5
-                    0xBF, 0x01, 0x00, 0x00, 0x00, // +87  mov edi, 1
-                    0xBE, 0x2B, 0x00, 0x00, 0x00, // +92  mov esi, 43
-                    0xBA, d96[0], d96[1], d96[2], d96[3], // +97  mov edx, DATA+96
-                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +102 mov r10d, 4
-                    0xCD, 0x80, // +108 int 0x80: response into DATA+96
-                    0x48, 0x85, 0xC0, // +110 test rax, rax
-                    0x0F, 0x85, 0x47, 0x00, 0x00, 0x00, // +113 jne bad
-                    // verify the response status word is 0 (ok)
-                    0x48, 0x8B, 0x04, 0x25, d96[0], d96[1], d96[2], d96[3],
-                    // +119 mov rax, [DATA+96]
-                    0x48, 0x85, 0xC0, // +127 test rax, rax
-                    0x0F, 0x85, 0x36, 0x00, 0x00, 0x00, // +130 jne bad
-                    // verify the first content word == "NEBULOSA"
+                    0x75, 0x7C, // +11  jne bad (+171)
+                    0xB8, 0x04, 0x00, 0x00, 0x00, // +13  send, wrong token
+                    0xBF, 0x01, 0x00, 0x00, 0x00, // +18
+                    0xBE, 0xE7, 0x03, 0x00, 0x00, // +23
+                    0xBA, d64[0], d64[1], d64[2], d64[3], // +28
+                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +33
+                    0xCD, 0x80, // +39
+                    0x48, 0x83, 0xF8, 0xFF, // +41   cmp rax, -1
+                    0x75, 0x5A, // +45  jne bad
+                    0xB8, 0x04, 0x00, 0x00, 0x00, // +47  fs request
+                    0xBF, 0x01, 0x00, 0x00, 0x00, // +52
+                    0xBE, 0x2B, 0x00, 0x00, 0x00, // +57
+                    0xBA, d64[0], d64[1], d64[2], d64[3], // +62
+                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +67
+                    0xCD, 0x80, // +73
+                    0x48, 0x83, 0xF8, 0x00, // +75   cmp rax, 0
+                    0x75, 0x39, // +79  jne bad
+                    0xB8, 0x05, 0x00, 0x00, 0x00, // +81  recv
+                    0xBF, 0x01, 0x00, 0x00, 0x00, // +86
+                    0xBE, 0x2B, 0x00, 0x00, 0x00, // +91
+                    0xBA, d96[0], d96[1], d96[2], d96[3], // +96
+                    0x41, 0xBA, 0x04, 0x00, 0x00, 0x00, // +101
+                    0xCD, 0x80, // +107
+                    0x48, 0x85, 0xC0, // +109  test rax, rax
+                    0x75, 0x22, // +112 jne bad
                     0x48, 0x8B, 0x04, 0x25, d112[0], d112[1], d112[2], d112[3],
-                    // +136 mov rax, [DATA+112] (content word 0)
+                    // +114 mov rax, [DATA+112]
                     0x48, 0xB9, neb[0], neb[1], neb[2], neb[3], neb[4], neb[5], neb[6],
-                    neb[7], // +144 mov rcx, "NEBULOSA"
-                    0x48, 0x39, 0xC8, // +154 cmp rax, rcx
-                    0x0F, 0x85, 0x1B, 0x00, 0x00, 0x00, // +157 jne bad (+190)
-                    // write loop (proves the process keeps working after IPC)
+                    neb[7], // +122 mov rcx, "NEBULOSA"
+                    0x48, 0x39, 0xC8, // +132 cmp rax, rcx
+                    0x75, 0x02, // +135 jne bad
                     0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2], d32[3],
-                    // +163 inc qword [DATA] [loop]
-                    0xB8, 0x01, 0x00, 0x00, 0x00, // +171 mov eax, 1
+                    // +137 inc qword [DATA] [loop]
+                    0xB8, 0x01, 0x00, 0x00, 0x00, // +145
                     0x48, 0xBF, d32[0], d32[1], d32[2], d32[3], 0x00, 0x00, 0x00,
-                    0x00, // +176 mov rdi, DATA
-                    0xCD, 0x80, // +186 int 0x80 (write)
-                    0xEB, 0xE5, // +188 jmp loop (+163)
-                    0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
-                    // +190 bad: mov rax, [0]
-                    0xEB, 0xF6, // +198 jmp bad
+                    0x00, // +150 mov rdi, DATA
+                    0xCD, 0x80, // +160
+                    0xB8, 0x06, 0x00, 0x00, 0x00, // +162 yield
+                    0xCD, 0x80, // +167
+                    0xEB, 0x82, // +169 jmp loop (+137): 137-171 = -34 = 0xDE
+                    0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, // +171 bad
+                    0xEB, 0xF6, // +179 jmp bad
                 ]
             };
 
-            let user = nebulosa_x86_64::userland::init();
-            let proc = match nebulosa_x86_64::paging::AddressSpace::from_active(
+            // The boot tables, restored by the kernel tail after termination.
+            let boot = nebulosa_x86_64::paging::AddressSpace::current();
+            let as_a = match nebulosa_x86_64::paging::AddressSpace::from_active(
                 hhdm_offset,
                 &mut frames,
             ) {
-                Ok(p) => p,
+                Ok(a) => a,
                 Err(e) => {
-                    let _ = writeln!(port, "[user] FAIL: from_active: {e:?}");
+                    let _ = writeln!(port, "[procs] FAIL: from_active a: {e:?}");
                     nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
                 }
             };
-            if let Err(e) =
-                proc.map_user_bytes(hhdm_offset, USER_CODE_VA, &USER_CODE, true, &mut frames)
-            {
-                let _ = writeln!(port, "[user] FAIL: map code: {e:?}");
-                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
-            }
-            // Data page: +0 = write counter, +64..96 = the fs request
-            // [op=1, "hello.tx", "t", 0], +96..128 = the response area.
-            let mut data_page = [0u8; 128];
-            data_page[64..72].copy_from_slice(&1u64.to_le_bytes());
+            let as_b = match nebulosa_x86_64::paging::AddressSpace::from_active(
+                hhdm_offset,
+                &mut frames,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(port, "[procs] FAIL: from_active b: {e:?}");
+                    nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                }
+            };
+            // B's data page carries the fs request at +64 (NBL-45 protocol).
+            let mut data_b = [0u8; 128];
+            data_b[64..72].copy_from_slice(&1u64.to_le_bytes());
             let name = b"hello.txt";
-            data_page[72..80].copy_from_slice(&name[0..8]);
-            data_page[80] = name[8];
-            if let Err(e) =
-                proc.map_user_bytes(hhdm_offset, USER_DATA_VA, &data_page, false, &mut frames)
-            {
-                let _ = writeln!(port, "[user] FAIL: map data: {e:?}");
-                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+            data_b[72..80].copy_from_slice(&name[0..8]);
+            data_b[80] = name[8];
+
+            for (space, code, data) in [
+                (&as_a, &USER_CODE_A[..], &[0u8; 8][..]),
+                (&as_b, &USER_CODE_B[..], &data_b[..]),
+            ] {
+                if let Err(e) =
+                    space.map_user_bytes(hhdm_offset, USER_CODE_VA, code, true, &mut frames)
+                {
+                    let _ = writeln!(port, "[procs] FAIL: map code: {e:?}");
+                    nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                }
+                if let Err(e) =
+                    space.map_user_bytes(hhdm_offset, USER_DATA_VA, data, false, &mut frames)
+                {
+                    let _ = writeln!(port, "[procs] FAIL: map data: {e:?}");
+                    nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                }
+                if let Err(e) =
+                    space.map_user_bytes(hhdm_offset, USER_STACK_VA, &[], false, &mut frames)
+                {
+                    let _ = writeln!(port, "[procs] FAIL: map stack: {e:?}");
+                    nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                }
             }
-            if let Err(e) = proc.map_user_bytes(hhdm_offset, USER_STACK_VA, &[], false, &mut frames)
-            {
-                let _ = writeln!(port, "[user] FAIL: map stack: {e:?}");
-                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
-            }
-            let _ = writeln!(port, "[user] entering ring 3 at {USER_CODE_VA:#x}");
             nebulosa_x86_64::userland::ipc_init();
-            // SAFETY: the code/data/stack pages are mapped in the process
-            // space (switched below); the user never returns — the exit path
-            // resumes in userland's kernel tail.
+            let user = nebulosa_x86_64::userland::init();
+            nebulosa_x86_64::userland::proc_init(
+                as_a,
+                as_b,
+                boot,
+                &user,
+                USER_CODE_VA,
+                USER_STACK_VA + 0x1000,
+            );
+            let _ = writeln!(port, "[procs] entering process A at {USER_CODE_VA:#x}");
+            // SAFETY: A's pages are mapped in its address space; the boot
+            // never returns here - the exit path resumes in userland's
+            // kernel tail (which restores the boot space).
             unsafe {
-                proc.switch_to();
+                nebulosa_x86_64::userland::proc_space(0).switch_to();
                 nebulosa_x86_64::userland::enter_user(&user, USER_CODE_VA, USER_STACK_VA + 0x1000);
             }
         }

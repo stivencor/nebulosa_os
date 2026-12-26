@@ -164,6 +164,7 @@ pub unsafe fn enter_user(sel: &UserSelectors, entry: u64, stack: u64) -> ! {
 /// GP registers saved by the syscall stub (pushed in reverse, so the struct
 /// order matches ascending memory: rax at [rsp+0]).
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SyscallRegs {
     rax: u64,
     rdi: u64,
@@ -176,12 +177,29 @@ struct SyscallRegs {
     r11: u64,
 }
 
+impl SyscallRegs {
+    const fn zeroed() -> Self {
+        SyscallRegs {
+            rax: 0,
+            rdi: 0,
+            rsi: 0,
+            rdx: 0,
+            rcx: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+        }
+    }
+}
+
 /// Syscall numbers (v1 table — NBL-43/NBL-44).
 const NR_WRITE: u64 = 1;
 const NR_GET_TICKS: u64 = 2;
 const NR_EXIT: u64 = 3;
 const NR_IPC_SEND: u64 = 4;
 const NR_IPC_RECV: u64 = 5;
+const NR_YIELD: u64 = 6;
 /// Return value for unimplemented syscalls (controlled error, no panic).
 const SYSCALL_ERR: u64 = u64::MAX;
 
@@ -204,6 +222,97 @@ static mut FS_SERVICE: Option<FsReadFn> = None;
 pub fn set_fs_service(f: FsReadFn) {
     // SAFETY: static mut, single-core boot, called before userspace exists.
     unsafe { core::ptr::addr_of_mut!(FS_SERVICE).write(Some(f)) };
+}
+
+/// Saved ring-3 context of a switched-out process (NBL-46): the 9 GP regs
+/// saved by the stub plus the CPU-pushed iretq frame below them.
+#[derive(Clone, Copy)]
+struct ProcSave {
+    regs: SyscallRegs,
+    frame: [u64; 5], // RIP, CS, RFLAGS, RSP, SS
+}
+
+impl ProcSave {
+    const fn zeroed() -> Self {
+        ProcSave {
+            regs: SyscallRegs {
+                rax: 0,
+                rdi: 0,
+                rsi: 0,
+                rdx: 0,
+                rcx: 0,
+                r8: 0,
+                r9: 0,
+                r10: 0,
+                r11: 0,
+            },
+            frame: [0; 5],
+        }
+    }
+}
+
+/// Multi-process state (NBL-46): two ring-3 processes, cooperative switching
+/// via the yield syscall. Only one process is inside the kernel at a time
+/// (IF=0, single core), so the shared RSP0 stack is safe in this model.
+static mut PROC_SPACES: [Option<crate::paging::AddressSpace>; 2] = [None, None];
+static mut PROC_SAVE: [ProcSave; 2] = [ProcSave::zeroed(), ProcSave::zeroed()];
+static mut PROC_BOOT: Option<crate::paging::AddressSpace> = None;
+static mut PROC_CURRENT: usize = 0;
+static mut PROC_WRITE_COUNTS: [u64; 2] = [0; 2];
+static mut PROC_STARTED: [bool; 2] = [false, false];
+static mut PROC_ENTRY: u64 = 0;
+static mut PROC_STACK_TOP: u64 = 0;
+static mut PROC_USER_CS: u64 = 0;
+static mut PROC_USER_SS: u64 = 0;
+
+/// Registers the two user processes' address spaces, the boot space (for the
+/// kernel tail) and the entry/stack for the not-yet-started process.
+pub fn proc_init(
+    a: crate::paging::AddressSpace,
+    b: crate::paging::AddressSpace,
+    boot: crate::paging::AddressSpace,
+    user_sel: &UserSelectors,
+    entry: u64,
+    stack_top: u64,
+) {
+    // SAFETY: static mut, single-core boot, called before userspace exists.
+    unsafe {
+        *core::ptr::addr_of_mut!(PROC_SPACES[0]) = Some(a);
+        *core::ptr::addr_of_mut!(PROC_SPACES[1]) = Some(b);
+        *core::ptr::addr_of_mut!(PROC_BOOT) = Some(boot);
+        *core::ptr::addr_of_mut!(PROC_ENTRY) = entry;
+        *core::ptr::addr_of_mut!(PROC_STACK_TOP) = stack_top;
+        *core::ptr::addr_of_mut!(PROC_USER_CS) = user_sel.code.0 as u64;
+        *core::ptr::addr_of_mut!(PROC_USER_SS) = user_sel.data.0 as u64;
+    }
+}
+
+/// The address space of process `i` (for the boot path's initial switch).
+pub fn proc_space(i: usize) -> crate::paging::AddressSpace {
+    // SAFETY: statics, registered by proc_init before userspace exists.
+    unsafe { PROC_SPACES[i].unwrap() }
+}
+
+/// Loads the saved ring-3 context of process `i` over the live stub frame
+/// (regs at `regs`, iretq frame right above). The stub's pops + iretq then
+/// resume that process.
+///
+/// # Safety
+/// `regs` must point at the stub's saved regs on the RSP0 stack; process `i`
+/// must have a saved (or crafted-initial) context.
+unsafe fn proc_restore(regs: &mut SyscallRegs, i: usize) {
+    // SAFETY: statics, single-core, IF=0 in the dispatcher.
+    unsafe {
+        let s = PROC_SAVE[i];
+        *regs = s.regs;
+        let frame = (regs as *const SyscallRegs).byte_add(72) as *mut u64;
+        for (k, w) in s.frame.iter().enumerate() {
+            frame.add(k).write_volatile(*w);
+        }
+        *core::ptr::addr_of_mut!(PROC_CURRENT) = i;
+        PROC_STARTED[i] = true;
+        PROC_SPACES[i].unwrap().switch_to();
+    }
 }
 
 /// Creates the IPC endpoints: 0 = generic smoke (token 42), 1 = fs service.
@@ -355,10 +464,21 @@ extern "C" fn syscall_dispatch(regs: &mut SyscallRegs) {
             // SAFETY: the pointer is in the user range and mapped (the
             // process's page tables protect kernel memory).
             let n = unsafe { (ptr as *const u64).read_volatile() };
+            // SAFETY: statics, single-core, IF=0 in the dispatcher.
+            let (cur, both_done) = unsafe {
+                let cur = *core::ptr::addr_of!(PROC_CURRENT);
+                let counts = core::ptr::addr_of_mut!(PROC_WRITE_COUNTS).as_mut().unwrap();
+                counts[cur] += 1;
+                (cur, counts[0] >= 3 && counts[1] >= 3)
+            };
             let mut port = serial::serial();
-            let _ = writeln!(port, "[user] syscall write n={n}");
+            let _ = writeln!(
+                port,
+                "[user] proc {} write n={n}",
+                if cur == 0 { "A" } else { "B" }
+            );
             set_return(regs, n);
-            if n >= 3 {
+            if both_done {
                 terminate_to_kernel(regs);
             }
         }
@@ -372,6 +492,37 @@ extern "C" fn syscall_dispatch(regs: &mut SyscallRegs) {
         NR_IPC_RECV => {
             let r = ipc_syscall(regs, true);
             set_return(regs, r);
+        }
+        NR_YIELD => {
+            // Cooperative switch (NBL-46): save the current ring-3 context,
+            // then restore the other process's — crafting its initial frame
+            // if it has never run. CR3 switches before the stub's iretq.
+            // SAFETY: statics, single-core, IF=0 in the dispatcher.
+            unsafe {
+                let cur = *core::ptr::addr_of!(PROC_CURRENT);
+                let frame = (regs as *const SyscallRegs).byte_add(72) as *const u64;
+                let mut f = [0u64; 5];
+                for (k, w) in f.iter_mut().enumerate() {
+                    *w = frame.add(k).read_volatile();
+                }
+                PROC_SAVE[cur] = ProcSave {
+                    regs: *regs,
+                    frame: f,
+                };
+                let next = 1 - cur;
+                if !PROC_STARTED[next] {
+                    // Craft the initial ring-3 frame for the first run.
+                    let entry = *core::ptr::addr_of!(PROC_ENTRY);
+                    let top = *core::ptr::addr_of!(PROC_STACK_TOP);
+                    let cs = *core::ptr::addr_of!(PROC_USER_CS);
+                    let ss = *core::ptr::addr_of!(PROC_USER_SS);
+                    PROC_SAVE[next] = ProcSave {
+                        regs: SyscallRegs::zeroed(),
+                        frame: [entry, cs, 0x2, top, ss],
+                    };
+                }
+                proc_restore(regs, next);
+            }
         }
         NR_EXIT => {
             terminate_to_kernel(regs);
@@ -388,6 +539,13 @@ extern "C" fn syscall_dispatch(regs: &mut SyscallRegs) {
 
 /// Kernel-side tail of the user smoke: reached only via the rewritten frame.
 extern "Rust" fn user_smoke_after() {
+    // SAFETY: statics, single-core; the boot space was registered in
+    // proc_init and the kernel half is identical in every space.
+    unsafe {
+        if let Some(boot) = (*core::ptr::addr_of!(PROC_BOOT)).as_ref() {
+            boot.switch_to();
+        }
+    }
     serial::log("[user] kernel regained control after userspace round-trips");
     serial::log("[ready]");
     crate::exit_qemu(crate::QemuExitCode::Success);
