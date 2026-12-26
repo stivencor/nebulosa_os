@@ -215,6 +215,10 @@ fn main() {
         fs::write(&disk_path, &img).expect("write disk0.img");
         cmd.arg("-m")
             .arg("256")
+            // NBL-48: the default qemu64 model lacks SMEP/SMAP; -cpu max
+            // exposes them so the CR4 write in userland::init doesn't fault.
+            .arg("-cpu")
+            .arg("max")
             .arg("-device")
             .arg("ich9-ahci,id=ahci")
             .arg("-drive")

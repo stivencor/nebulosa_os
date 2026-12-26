@@ -205,13 +205,41 @@ impl AddressSpace {
         Ok(Self { l4_frame: frame })
     }
 
-    /// Mapper over this address space's L4 — valid regardless of which CR3 is
+    /// Mapper over this address space's L4 - valid regardless of which CR3 is
     /// currently loaded, because tables are reached through the HHDM.
     fn mapper(&self, hhdm: u64) -> OffsetPageTable<'static> {
         // SAFETY: hhdm covers the frame; this L4 is exclusively owned.
         unsafe {
             let p = (hhdm + self.l4_frame.start_address().as_u64()) as *mut PageTable;
             OffsetPageTable::new(&mut *p, VirtAddr::new(hhdm))
+        }
+    }
+
+    /// Leaf PTE flags of the 4 KiB page at `va`: (writable, executable).
+    /// `None` if any level is unmapped. Used by the W^X verification (NBL-48).
+    pub fn user_pte_flags(&self, hhdm: u64, va: u64) -> Option<(bool, bool)> {
+        // SAFETY: hhdm covers every table of this space; read-only walk over
+        // page tables exclusively owned by this address space.
+        unsafe {
+            let mut table = (hhdm + self.l4_frame.start_address().as_u64()) as *const PageTable;
+            for shift in [39u64, 30, 21] {
+                let t = &*table;
+                let e = &t[((va >> shift) & 0x1FF) as usize];
+                if !e.flags().contains(PageTableFlags::PRESENT) {
+                    return None;
+                }
+                table = (hhdm + e.addr().as_u64()) as *const PageTable;
+            }
+            let t = &*table;
+            let e = &t[((va >> 12) & 0x1FF) as usize];
+            if !e.flags().contains(PageTableFlags::PRESENT) {
+                return None;
+            }
+            let f = e.flags();
+            Some((
+                f.contains(PageTableFlags::WRITABLE),
+                !f.contains(PageTableFlags::NO_EXECUTE),
+            ))
         }
     }
 

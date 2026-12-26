@@ -104,15 +104,14 @@ pub fn init() -> UserSelectors {
         KERNEL_CS = kcode.0 as u64;
         KERNEL_SS = kdata.0 as u64;
 
-        // SMAP would fault the dispatcher's read of the user buffer through
-        // its user VA. The real design uses STAC/CLAC around user-memory
-        // access; the spike clears the flag (logged as evidence).
+        // SMAP/SMEP (NBL-48): the strategy requires both active with
+        // userspace. The dispatcher wraps every user-memory access in
+        // STAC/CLAC; a wild kernel access to a user VA now faults.
         let mut cr4 = Cr4::read();
-        if cr4.contains(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION) {
-            cr4.remove(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION);
-            Cr4::write(cr4);
-            serial::log("[user] SMAP cleared (spike; STAC/CLAC lands later)");
-        }
+        cr4.insert(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION);
+        cr4.insert(Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION);
+        Cr4::write(cr4);
+        serial::log("[user] SMEP+SMAP enabled (STAC/CLAC at user accesses)");
 
         // RPL=3 on both user selectors (mandatory for iretq to ring 3).
         let mut code = ucode;
@@ -379,9 +378,11 @@ fn ipc_syscall(regs: &SyscallRegs, recv: bool) -> u64 {
             Ok(m) => {
                 // SAFETY: user-range pointer, mapped in the process tables.
                 let dst = ptr as *mut u64;
-                for (i, w) in m.iter().enumerate() {
-                    unsafe { dst.add(i).write_volatile(*w) };
-                }
+                with_user_access(|| {
+                    for (i, w) in m.iter().enumerate() {
+                        unsafe { dst.add(i).write_volatile(*w) };
+                    }
+                });
                 let mut port = serial::serial();
                 let _ = writeln!(port, "[ipc] recv ep={ep} msg={m:?}");
                 0
@@ -396,9 +397,11 @@ fn ipc_syscall(regs: &SyscallRegs, recv: bool) -> u64 {
         let mut msg: Msg = [0; MSG_WORDS];
         // SAFETY: user-range pointer, mapped in the process tables.
         let src = ptr as *const u64;
-        for (i, w) in msg.iter_mut().enumerate() {
-            *w = unsafe { src.add(i).read_volatile() };
-        }
+        with_user_access(|| {
+            for (i, w) in msg.iter_mut().enumerate() {
+                *w = unsafe { src.add(i).read_volatile() };
+            }
+        });
         match t.send(ep, token, msg) {
             Ok(()) => {
                 if ep == FS_EP {
@@ -426,6 +429,22 @@ fn is_user_ptr(ptr: u64, len: u64) -> bool {
     const USER_BASE: u64 = 0x4000_0000;
     const USER_LIMIT: u64 = 0x5000_0000;
     ptr >= USER_BASE && ptr.checked_add(len).is_some_and(|end| end <= USER_LIMIT)
+}
+
+/// Runs `f` with SMAP temporarily disabled (STAC..CLAC): the only sanctioned
+/// window in which the kernel may touch user VAs (NBL-48).
+fn with_user_access<R>(f: impl FnOnce() -> R) -> R {
+    // SAFETY: STAC is immediately followed by CLAC in this frame; `f` cannot
+    // unwind past it (no panics on this path — errors are returned values).
+    unsafe {
+        core::arch::asm!("stac", options(nomem, nostack, preserves_flags));
+    }
+    let r = f();
+    // SAFETY: pairs with the STAC above, re-arming SMAP.
+    unsafe {
+        core::arch::asm!("clac", options(nomem, nostack, preserves_flags));
+    }
+    r
 }
 
 /// Writes a return value into the saved rax (visible to the user after
@@ -463,7 +482,7 @@ extern "C" fn syscall_dispatch(regs: &mut SyscallRegs) {
             }
             // SAFETY: the pointer is in the user range and mapped (the
             // process's page tables protect kernel memory).
-            let n = unsafe { (ptr as *const u64).read_volatile() };
+            let n = with_user_access(|| unsafe { (ptr as *const u64).read_volatile() });
             // SAFETY: statics, single-core, IF=0 in the dispatcher.
             let (cur, both_done) = unsafe {
                 let cur = *core::ptr::addr_of!(PROC_CURRENT);
