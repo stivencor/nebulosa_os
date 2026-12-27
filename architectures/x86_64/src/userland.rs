@@ -93,9 +93,13 @@ pub fn init() -> UserSelectors {
         // Reload the segment registers: after lgdt the previous (Limine)
         // selectors point outside the new GDT limit.
         CS::set_reg(kcode);
-        // The syscall gate was built at the first IDT.load() with Limine's
-        // CS; patch it to OUR kernel CS now (see patch_gate_cs doc).
-        crate::interrupts::patch_gate_cs(0x80, kcode);
+        // Every IDT gate was built at the first IDT.load() with Limine's
+        // CS; after the new GDT that selector is invalid, so ALL gates must
+        // be repointed to OUR kernel CS (NBL-50: only patching 0x80 left the
+        // #PF gate dead - a ring-3 fault double-faulted silently).
+        for v in 0..=255u16 {
+            crate::interrupts::patch_gate_cs(v as u8, kcode);
+        }
         DS::set_reg(kdata);
         ES::set_reg(kdata);
         SS::set_reg(kdata);

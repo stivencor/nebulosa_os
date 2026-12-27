@@ -1302,7 +1302,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                     0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2], d32[3],
                     // +156 inc qword [DATA] [loop]
                     0x48, 0x83, 0x3C, 0x25, d32[0], d32[1], d32[2], d32[3],
-                    0x7F, // +164 cmp qword [DATA], 127 (fault trigger disarmed: #PF delivery defect, NBL-50)
+                    0x03, // +164 cmp qword [DATA], 3 (deliberate fault trigger, contained by NBL-49)
                     0x74, 0x1A, // +173 je fault (+201)
                     0xB8, 0x01, 0x00, 0x00, 0x00, // +175 mov eax, 1
                     0x48, 0xBF, d32[0], d32[1], d32[2], d32[3], 0x00, 0x00, 0x00,
