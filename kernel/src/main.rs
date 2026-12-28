@@ -1201,12 +1201,43 @@ fn kernel_main<W: Write>(port: &mut W) {
             // +25  mov eax, 6 (yield)      (5)
             // +30  int 0x80                (2)
             // +32  jmp loop                (2)
-            static USER_CODE_A: [u8; 34] = {
+            // Process A: writes 4 pixels into the userspace framebuffer
+            // (mapped at 0x40004000), then loops write+yield.
+            // +0   mov qword [FB+0], 0x11223344   (11)
+            // +11  mov qword [FB+4], 0x55667788   (11)
+            // +22  mov qword [FB+8], 0x99AABBCC   (11)
+            // +33  mov qword [FB+12], 0xDDEEFF00  (11)
+            // +44  inc qword [DATA]               (8)  [loop]
+            // +52  mov eax, 1                     (5)
+            // +57  mov rdi, DATA                  (10)
+            // +67  int 0x80 (write)               (2)
+            // +69  mov eax, 6 (yield)             (5)
+            // +74  int 0x80                       (2)
+            // +76  jmp loop                       (2)
+            static USER_CODE_A: [u8; 78] = {
                 let d32 = (USER_DATA_VA as u32).to_le_bytes();
+                let f0 = (0x4000_4000u32).to_le_bytes();
+                let f1 = (0x4000_4004u32).to_le_bytes();
+                let f2 = (0x4000_4008u32).to_le_bytes();
+                let f3 = (0x4000_400Cu32).to_le_bytes();
                 [
-                    0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2], d32[3], 0xB8, 0x01, 0x00, 0x00,
-                    0x00, 0x48, 0xBF, d32[0], d32[1], d32[2], d32[3], 0x00, 0x00, 0x00, 0x00, 0xCD,
-                    0x80, 0xB8, 0x06, 0x00, 0x00, 0x00, 0xCD, 0x80, 0xEB, 0xDE,
+                    0xC7, 0x04, 0x25, f0[0], f0[1], f0[2], f0[3], 0x44, 0x33, 0x22,
+                    0x11, // +0  mov qword [FB+0], 0x11223344
+                    0xC7, 0x04, 0x25, f1[0], f1[1], f1[2], f1[3], 0x88, 0x77, 0x66,
+                    0x55, // +11 mov qword [FB+4], 0x55667788
+                    0xC7, 0x04, 0x25, f2[0], f2[1], f2[2], f2[3], 0xCC, 0xBB, 0xAA,
+                    0x99, // +22 mov qword [FB+8], 0x99AABBCC
+                    0xC7, 0x04, 0x25, f3[0], f3[1], f3[2], f3[3], 0x00, 0xFF, 0xEE,
+                    0xDD, // +33 mov qword [FB+12], 0xDDEEFF00
+                    0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2], d32[3],
+                    // +44 inc qword [DATA] [loop]
+                    0xB8, 0x01, 0x00, 0x00, 0x00, // +52 mov eax, 1
+                    0x48, 0xBF, d32[0], d32[1], d32[2], d32[3], 0x00, 0x00, 0x00,
+                    0x00, // +57 mov rdi, DATA
+                    0xCD, 0x80, // +67 int 0x80 (write)
+                    0xB8, 0x06, 0x00, 0x00, 0x00, // +69 mov eax, 6 (yield)
+                    0xCD, 0x80, // +74
+                    0xEB, 0xDE, // +76 jmp loop (+44)
                 ]
             };
             // Process B: checks + fs request + write loop with a DELIBERATE
@@ -1389,6 +1420,45 @@ fn kernel_main<W: Write>(port: &mut W) {
                 port,
                 "[procs] W^X verified: code RX, data RW+NX (both processes)"
             );
+            // NBL-54: map the GOP framebuffer into A's address space at
+            // USER_FB_VA (RW, NX, user). The GOP fb is physically contiguous
+            // in QEMU; ~1000 pages for 1280x800x32. Only A maps it (B does
+            // not have the framebuffer).
+            const USER_FB_VA: u64 = 0x4000_4000;
+            if let Some(info) = framebuffer {
+                let pages = (info.stride_bytes() * info.height as u64).div_ceil(4096);
+                for i in 0..pages {
+                    // SAFETY: the GOP framebuffer is physically contiguous in
+                    // QEMU and is intentionally shared with the process.
+                    let mapped = unsafe {
+                        nebulosa_x86_64::paging::AddressSpace::map_user_frame(
+                            &as_a,
+                            hhdm_offset,
+                            USER_FB_VA + i * 4096,
+                            info.base.0 + i * 4096,
+                            &mut frames,
+                        )
+                    };
+                    if let Err(e) = mapped {
+                        let _ = writeln!(port, "[procs] FAIL: map fb page {i}: {e:?}");
+                        nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                    }
+                }
+                nebulosa_x86_64::userland::set_fb_probe(
+                    info.base.0,
+                    hhdm_offset,
+                    [
+                        (0, 0x11223344),
+                        (4, 0x55667788),
+                        (8, 0x99AABBCC),
+                        (12, 0xDDEEFF00),
+                    ],
+                );
+                let _ = writeln!(
+                    port,
+                    "[fbu] fb mapped in ring 3: {pages} pages at {USER_FB_VA:#x}"
+                );
+            }
             nebulosa_x86_64::userland::ipc_init();
             let user = nebulosa_x86_64::userland::init();
             nebulosa_x86_64::userland::proc_init(
