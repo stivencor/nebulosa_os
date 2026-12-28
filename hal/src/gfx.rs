@@ -148,6 +148,61 @@ impl<'a> Surface<'a> {
     }
 }
 
+/// A window rectangle and its focus state (NBL-57).
+pub struct Window {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub focused: bool,
+}
+
+/// Channel colors for the window chrome.
+pub struct WindowColors {
+    pub focused_title: u32,
+    pub idle_title: u32,
+    pub body: u32,
+    pub border: u32,
+}
+
+/// Title-bar height in pixels.
+pub const TITLE_H: u32 = 8;
+
+/// Composites one window onto the surface: border, title bar (bright when
+/// focused, dim otherwise) and body. Pure logic over the Surface.
+pub fn draw_window(surf: &mut Surface, win: &Window, c: &WindowColors) {
+    surf.stroke_rect(win.x, win.y, win.w, win.h, c.border);
+    let title = if win.focused {
+        c.focused_title
+    } else {
+        c.idle_title
+    };
+    if win.h > TITLE_H + 1 {
+        surf.fill_rect(
+            win.x + 1,
+            win.y + 1,
+            win.w.saturating_sub(2),
+            TITLE_H,
+            title,
+        );
+        surf.fill_rect(
+            win.x + 1,
+            win.y + 1 + TITLE_H,
+            win.w.saturating_sub(2),
+            win.h - TITLE_H - 2,
+            c.body,
+        );
+    } else {
+        surf.fill_rect(
+            win.x + 1,
+            win.y + 1,
+            win.w.saturating_sub(2),
+            win.h.saturating_sub(2),
+            title,
+        );
+    }
+}
+
 /// Minimal 8x8 glyph set (7 rows of pixels + 1 blank): the characters the
 /// smokes render. MSB = leftmost pixel. Hand-authored — letterforms are
 /// approximate (documented in NBL-53).
@@ -248,6 +303,67 @@ mod tests {
         assert!(glyph(b'A').is_some());
         assert!(glyph(b' ').is_some());
         assert!(glyph(b'?').is_none());
+    }
+
+    fn win_colors() -> WindowColors {
+        WindowColors {
+            focused_title: 0x10,
+            idle_title: 0x20,
+            body: 0x30,
+            border: 0x40,
+        }
+    }
+
+    #[test]
+    fn draw_window_focused_and_body() {
+        let mut s = surf(32, 32);
+        let w = Window {
+            x: 4,
+            y: 4,
+            w: 16,
+            h: 20,
+            focused: true,
+        };
+        let c = win_colors();
+        draw_window(&mut s, &w, &c);
+        // Border stroke.
+        assert_eq!(s.read_pixel(4, 4), 0x40);
+        // Title bar: bright when focused.
+        assert_eq!(s.read_pixel(6, 6), 0x10);
+        // Body below the title bar.
+        assert_eq!(s.read_pixel(6, 15), 0x30);
+    }
+
+    #[test]
+    fn draw_window_focus_swap() {
+        let mut s = surf(32, 32);
+        let c = win_colors();
+        let mut w1 = Window {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 16,
+            focused: true,
+        };
+        let w2 = Window {
+            x: 16,
+            y: 0,
+            w: 10,
+            h: 16,
+            focused: false,
+        };
+        draw_window(&mut s, &w1, &c);
+        draw_window(&mut s, &w2, &c);
+        assert_eq!(s.read_pixel(2, 2), 0x10); // w1 focused
+        assert_eq!(s.read_pixel(18, 2), 0x20); // w2 idle
+                                               // Focus switch + recompose: title colors swap.
+        w1.focused = false;
+        let mut w2f = w2;
+        w2f.focused = true;
+        draw_window(&mut s, &w1, &c);
+        draw_window(&mut s, &w2f, &c);
+        assert_eq!(s.read_pixel(2, 2), 0x20); // w1 now idle
+        assert_eq!(s.read_pixel(18, 2), 0x10); // w2 now focused
     }
 
     #[test]
