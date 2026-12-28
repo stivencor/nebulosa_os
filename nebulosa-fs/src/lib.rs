@@ -3,12 +3,16 @@
 //! testable. Drivers (AHCI block device, FAT32 parser) implement the trait
 //! on top of their own storage in later tasks.
 //!
+//! NBL-51: this crate is pure logic — `unsafe` is forbidden here outright
+//! (SECURITY_STRATEGY.md unsafe policy).
+//!
 //! The spike uses fixed-capacity storage (16 files, 4 KiB each, 32-byte
 //! names) and a flat namespace (no directories) — no `alloc` required, so
 //! the kernel can instantiate it as a static without a global allocator.
 //! Capacity bounds are documented constants, not implementation accidents.
 
 #![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
 
 pub mod fat32;
 
