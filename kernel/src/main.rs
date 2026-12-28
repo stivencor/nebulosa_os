@@ -1289,7 +1289,7 @@ fn kernel_main<W: Write>(port: &mut W) {
             // fault @ +202
             // +201 mov rax, [0]            (8)
             // +210 jmp fault               (2)
-            static USER_CODE_B: [u8; 212] = {
+            static USER_CODE_B: [u8; 215] = {
                 let d32 = (USER_DATA_VA as u32).to_le_bytes();
                 let d64 = ((USER_DATA_VA + 64) as u32).to_le_bytes();
                 let d96 = ((USER_DATA_VA + 96) as u32).to_le_bytes();
@@ -1342,9 +1342,9 @@ fn kernel_main<W: Write>(port: &mut W) {
                     0xB8, 0x06, 0x00, 0x00, 0x00, // +192 yield
                     0xCD, 0x80, // +197
                     0xEB, 0xD3, // +200 jmp loop (+157)
-                    0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
-                    // +202 fault: mov rax, [0]
-                    0xEB, 0xF6, // +210 jmp fault
+                    0xC7, 0x04, 0x25, 0x00, 0x40, 0x00, 0x40, 0xEF, 0xBE, 0xAD,
+                    0xDE, // +202 fault: mov qword [0x40004000], 0xDEADBEEF
+                    0xEB, 0xF3, // +213 jmp fault
                 ]
             };
 
@@ -1454,6 +1454,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                         (12, 0xDDEEFF00),
                     ],
                 );
+                nebulosa_x86_64::userland::set_expected_fault(1, 0x4000_4000);
                 let _ = writeln!(
                     port,
                     "[fbu] fb mapped in ring 3: {pages} pages at {USER_FB_VA:#x}"

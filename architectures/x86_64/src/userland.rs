@@ -235,6 +235,17 @@ pub fn set_fb_probe(base_phys: u64, hhdm: u64, checks: [(u64, u32); 4]) {
     unsafe { core::ptr::addr_of_mut!(FB_PROBE).write(Some((base_phys, hhdm, checks))) };
 }
 
+/// The (process, cr2) pair the smoke EXPECTS to fault (NBL-54 isolation):
+/// e.g. process B writing to the framebuffer VA it does not have mapped.
+static mut EXPECTED_FAULT: Option<(usize, u64)> = None;
+
+/// Registers the expected contained fault, turning its occurrence into a
+/// positive isolation check (cr2 must match exactly).
+pub fn set_expected_fault(proc_id: usize, cr2: u64) {
+    // SAFETY: static mut, single-core boot, called before userspace exists.
+    unsafe { core::ptr::addr_of_mut!(EXPECTED_FAULT).write(Some((proc_id, cr2))) };
+}
+
 /// Reads the probe pixels through the HHDM and compares them with the
 /// registered expectations. No probe registered = vacuously true.
 fn fb_verify() -> bool {
@@ -539,8 +550,23 @@ pub unsafe fn handle_user_fault(frame: *mut u64, rip: u64, cr2: u64) -> bool {
         // too (the faulting process may terminate the smoke first).
         let fb_ok = fb_verify();
         let _ = writeln!(port, "[fbu] userspace fb readback: ok={fb_ok}");
+        // NBL-54 isolation: if an expected fault was registered, the faulting
+        // process and CR2 must match exactly (e.g. B writing to the
+        // framebuffer VA it does not have mapped).
+        let iso_ok = match *core::ptr::addr_of!(EXPECTED_FAULT) {
+            Some((p, c)) => {
+                let m = p == cur && c == cr2;
+                let _ = writeln!(
+                    port,
+                    "[iso] fb access denied: expected proc={} cr2={c:#x} match={m}",
+                    if p == 0 { "A" } else { "B" }
+                );
+                m
+            }
+            None => true,
+        };
         write_kernel_frame(frame);
-        counts[other] >= 3 && fb_ok
+        counts[other] >= 3 && fb_ok && iso_ok
     }
 }
 
