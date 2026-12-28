@@ -29,3 +29,23 @@
 ## Respuesta ante incidentes
 
 Vulnerabilidad en kernel: tarea Jira `security`, prioridad máxima, sin detalle público hasta fix; backport a ramas `release/*` vivas; nota en changelog del siguiente release. Nunca publicar exploits en issues abiertos.
+
+
+## Checklist de cumplimiento (NBL-51, 2026-12-27)
+
+| Principio | Estado | Evidencia |
+|---|---|---|
+| W^X (ninguna página ejecutable+escribible) | ✅ verificado en boot | NBL-48 (PR #35): PTEs de usuario afirmados RX/RW+NX en el smoke |
+| SMEP/SMAP (x86_64) | ✅ activos con STAC/CLAC | NBL-48 (PR #35); runner con `-cpu max` |
+| PAN/UAO + PXN (AArch64) | ⚠️ pendiente | tarea por crear (hardening AArch64) |
+| Validación en cada syscall | ✅ rango de punteros + errores controlados | NBL-43 (PR #31) |
+| IPC por capacidades | ⚠️ tokens v1; por-proceso pendiente | NBL-44 (PR #32); denegaciones BadToken/NotPermitted verificadas |
+| Fuzzing del parser FS | ✅ 200 mutaciones xorshift sin panic | NBL-41 (PR #30) |
+| `deny(unsafe_code)` en lógica pura | ✅ nebulosa-fs | NBL-51 (este PR) |
+| Inventario `unsafe` documentado | ✅ ~98 % con invariantes | `UNSAFE_AUDIT.md` (NBL-51) |
+| Contención de faults ring 3 | ✅ log + terminación controlada | NBL-49/NBL-50 (PRs #36/#37); fix IDT gates |
+| ASLR del kernel | ⚠️ pendiente (limitación documentada) | mappings fijos del bootloader |
+| Arranque seguro | fuera de alcance v1 (confianza en UEFI) | documentado arriba |
+| Secretos en repo/logs | ✅ `.gitignore` cubre `.env*` | verificado NBL-51 |
+
+**Pendientes programados:** PAN/UAO AArch64, capacidades IPC por proceso, ASLR. **Revisión:** agentic completada; firma humana pendiente.
