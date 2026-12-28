@@ -221,6 +221,35 @@ const FS_OP_READ: u64 = 1;
 pub type FsReadFn = fn(&str, &mut [u8]) -> Result<usize, ()>;
 static mut FS_SERVICE: Option<FsReadFn> = None;
 
+/// A framebuffer probe: (base physical, hhdm, (offset, expected) pairs).
+type FbProbe = (u64, u64, [(u64, u32); 4]);
+
+/// Userspace framebuffer probe (NBL-54): framebuffer base physical address,
+/// HHDM offset and the (byte-offset, expected-u32) pairs the kernel verifies
+/// at smoke termination — the process wrote them from ring 3.
+static mut FB_PROBE: Option<FbProbe> = None;
+
+/// Registers the userspace-framebuffer verification probe.
+pub fn set_fb_probe(base_phys: u64, hhdm: u64, checks: [(u64, u32); 4]) {
+    // SAFETY: static mut, single-core boot, called before userspace exists.
+    unsafe { core::ptr::addr_of_mut!(FB_PROBE).write(Some((base_phys, hhdm, checks))) };
+}
+
+/// Reads the probe pixels through the HHDM and compares them with the
+/// registered expectations. No probe registered = vacuously true.
+fn fb_verify() -> bool {
+    // SAFETY: statics, single-core, IF=0 in the dispatcher; the reads hit
+    // the kernel-half HHDM mapping of the framebuffer.
+    unsafe {
+        let Some((base, hhdm, checks)) = *core::ptr::addr_of!(FB_PROBE) else {
+            return true;
+        };
+        checks
+            .iter()
+            .all(|(off, want)| ((hhdm + base + off) as *const u32).read_volatile() == *want)
+    }
+}
+
 /// Registers the fs service's read backend (the kernel ramfs).
 pub fn set_fs_service(f: FsReadFn) {
     // SAFETY: static mut, single-core boot, called before userspace exists.
@@ -506,8 +535,12 @@ pub unsafe fn handle_user_fault(frame: *mut u64, rip: u64, cr2: u64) -> bool {
             "[fault] proc {} page fault (rip={rip:#x} cr2={cr2:#x}) - process terminated",
             if cur == 0 { "A" } else { "B" }
         );
+        // NBL-54: verify the userspace framebuffer writes on this exit path
+        // too (the faulting process may terminate the smoke first).
+        let fb_ok = fb_verify();
+        let _ = writeln!(port, "[fbu] userspace fb readback: ok={fb_ok}");
         write_kernel_frame(frame);
-        counts[other] >= 3
+        counts[other] >= 3 && fb_ok
     }
 }
 
@@ -540,6 +573,16 @@ extern "C" fn syscall_dispatch(regs: &mut SyscallRegs) {
             );
             set_return(regs, n);
             if both_done {
+                // NBL-54: verify the userspace framebuffer writes before
+                // ending the smoke.
+                let ok = fb_verify();
+                {
+                    let mut port = serial::serial();
+                    let _ = writeln!(port, "[fbu] userspace fb readback: ok={ok}");
+                }
+                if !ok {
+                    crate::exit_qemu(crate::QemuExitCode::Failed);
+                }
                 terminate_to_kernel(regs);
             }
         }

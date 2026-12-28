@@ -276,6 +276,40 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Maps an EXISTING physical frame at user `va` (RW, NX,
+    /// user-accessible) — NBL-54: the userspace framebuffer. The frame is
+    /// shared: the kernel keeps its own mapping (HHDM) and reads back what
+    /// the process writes.
+    ///
+    /// # Safety
+    /// `phys` must be a valid, 4 KiB-aligned physical frame the caller owns
+    /// the right to share with userspace (e.g. the GOP framebuffer).
+    pub unsafe fn map_user_frame(
+        &self,
+        hhdm: u64,
+        va: u64,
+        phys: u64,
+        alloc: &mut dyn PhysicalFrameAllocator,
+    ) -> Result<(), PagingError> {
+        let mut src = FrameSource(alloc);
+        // SAFETY: per the contract above; the frame is 4 KiB-aligned.
+        unsafe {
+            let frame = PhysFrame::<Size4KiB>::from_start_address(x86_64::PhysAddr::new(phys))
+                .map_err(|_| PagingError::MapFailed)?;
+            let mut mapper = self.mapper(hhdm);
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+            let flags = PageTableFlags::PRESENT
+                | PageTableFlags::WRITABLE
+                | PageTableFlags::USER_ACCESSIBLE
+                | PageTableFlags::NO_EXECUTE;
+            mapper
+                .map_to(page, frame, flags, &mut src)
+                .map_err(|_| PagingError::MapFailed)?
+                .flush();
+        }
+        Ok(())
+    }
+
     /// Maps one 4 KiB user page at `va` holding `bytes` (zero-padded to the
     /// page; the frame is zeroed first so the spike has deterministic content
     /// beyond `bytes`). W^X policy by `exec`: true → read-only + executable
