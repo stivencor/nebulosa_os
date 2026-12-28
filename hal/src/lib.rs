@@ -10,6 +10,7 @@
 pub mod boot;
 pub mod console;
 pub mod frame;
+pub mod gfx;
 pub mod heap;
 pub mod input;
 pub mod ipc;
