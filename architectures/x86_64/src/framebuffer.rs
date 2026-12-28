@@ -95,4 +95,9 @@ impl Framebuffer {
     pub fn text(&mut self, s: &str, x: u32, y: u32, color: u32) {
         self.surface().text(s, x, y, color);
     }
+
+    /// Copies a rectangle within the surface (NBL-55: scroll/move).
+    pub fn copy_rect(&mut self, sx: u32, sy: u32, w: u32, h: u32, dx: u32, dy: u32) {
+        self.surface().copy_rect(sx, sy, w, h, dx, dy);
+    }
 }

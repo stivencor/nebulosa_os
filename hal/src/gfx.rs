@@ -96,6 +96,35 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// Copies an `w`x`h` rectangle from (sx, sy) to (dx, dy) within the
+    /// surface (NBL-55: the scroll/window-move primitive). Clipped to the
+    /// surface for both source and destination; correct when the regions
+    /// overlap (row order follows the copy direction, like memmove).
+    pub fn copy_rect(&mut self, sx: u32, sy: u32, w: u32, h: u32, dx: u32, dy: u32) {
+        // Clip to the surface on BOTH ends.
+        let w = w
+            .min(self.width.saturating_sub(sx))
+            .min(self.width.saturating_sub(dx));
+        let h = h
+            .min(self.height.saturating_sub(sy))
+            .min(self.height.saturating_sub(dy));
+        if w == 0 || h == 0 {
+            return;
+        }
+        let sb = self.stride_bytes as usize;
+        let bw = w as usize * 4;
+        let src = (sy as usize * sb) + sx as usize * 4;
+        let dst = (dy as usize * sb) + dx as usize * 4;
+        let step: isize = if dy > sy { -1 } else { 1 };
+        let first: isize = if step < 0 { h as isize - 1 } else { 0 };
+        for i in 0..h as isize {
+            let row = (first + i * step) as usize;
+            let s = src + row * sb;
+            let d = dst + row * sb;
+            self.buf.copy_within(s..s + bw, d);
+        }
+    }
+
     /// Blits one 8x8 glyph (MSB = leftmost pixel of each row); set bits get
     /// `fg`, clear bits are left untouched.
     pub fn blit_glyph(&mut self, x: u32, y: u32, fg: u32, rows: &[u8; 8]) {
@@ -219,5 +248,59 @@ mod tests {
         assert!(glyph(b'A').is_some());
         assert!(glyph(b' ').is_some());
         assert!(glyph(b'?').is_none());
+    }
+
+    #[test]
+    fn copy_rect_non_overlapping() {
+        let mut s = surf(16, 8);
+        s.fill_rect(0, 0, 4, 4, 0xAA);
+        s.copy_rect(0, 0, 4, 4, 8, 4);
+        assert_eq!(s.read_pixel(8, 4), 0xAA);
+        assert_eq!(s.read_pixel(11, 7), 0xAA);
+        // The source stays intact.
+        assert_eq!(s.read_pixel(0, 0), 0xAA);
+        // Outside the copied region: untouched.
+        assert_eq!(s.read_pixel(12, 4), 0);
+    }
+
+    #[test]
+    fn copy_rect_horizontal_overlap() {
+        let mut s = surf(16, 4);
+        s.fill_rect(0, 0, 4, 1, 0xAA);
+        s.fill_rect(0, 0, 2, 1, 0xBB); // marker on pixels 0-1
+                                       // Shift the 4-pixel row 2 px right: overlapping horizontally.
+                                       // memmove of the full row: row[k+2] = old row[k].
+        s.copy_rect(0, 0, 4, 1, 2, 0);
+        assert_eq!(s.read_pixel(2, 0), 0xBB); // old pixel 0
+        assert_eq!(s.read_pixel(4, 0), 0xAA); // old pixel 2
+        assert_eq!(s.read_pixel(5, 0), 0xAA); // old pixel 3
+        assert_eq!(s.read_pixel(0, 0), 0xBB); // retained
+        assert_eq!(s.read_pixel(1, 0), 0xBB); // retained
+    }
+
+    #[test]
+    fn copy_rect_vertical_overlap_down() {
+        let mut s = surf(8, 8);
+        s.fill_rect(0, 0, 8, 2, 0xAA); // rows 0-1
+        s.fill_rect(0, 0, 8, 1, 0xBB); // marker on row 0
+                                       // Scroll down 1 row: dst_y > src_y -> bottom-up order required.
+                                       // memmove of the block: row[dy+r] = old row[sy+r].
+        s.copy_rect(0, 0, 8, 2, 0, 1);
+        assert_eq!(s.read_pixel(0, 1), 0xBB); // old row 0
+        assert_eq!(s.read_pixel(0, 2), 0xAA); // old row 1
+        assert_eq!(s.read_pixel(0, 0), 0xBB); // retained
+    }
+
+    #[test]
+    fn copy_rect_clipped_to_surface() {
+        let mut s = surf(8, 8);
+        s.fill_rect(0, 0, 8, 8, 0xAA);
+        // Destination partially off-screen: the clip drops those pixels.
+        s.copy_rect(0, 0, 8, 8, 4, 6);
+        assert_eq!(s.read_pixel(4, 6), 0xAA);
+        assert_eq!(s.read_pixel(7, 7), 0xAA);
+        // Fully out-of-bounds: no-op, no panic.
+        s.copy_rect(0, 0, 8, 8, 16, 0);
+        s.copy_rect(0, 0, 8, 8, 0, 16);
     }
 }

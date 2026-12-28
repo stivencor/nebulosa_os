@@ -967,9 +967,17 @@ fn kernel_main<W: Write>(port: &mut W) {
                         );
                         nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
                     }
+                    // NBL-55: copy the first text cell 32 px right and verify
+                    // the glyph pixel moved with it (readback).
+                    f.copy_rect(32, 32, 8, 8, 64, 32);
+                    let copied = f.read_pixel(65, 32) == fg;
+                    if !copied {
+                        let _ = writeln!(port, "[fb] FAIL: copy_rect glyph pixel");
+                        nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                    }
                     let _ = writeln!(
                         port,
-                        "[fb] framebuffer smoke passed: {}x{} bpp={} verified by readback",
+                        "[fb] framebuffer smoke passed: {}x{} bpp={} verified by readback (+copy_rect)",
                         f.width(),
                         f.height(),
                         32
