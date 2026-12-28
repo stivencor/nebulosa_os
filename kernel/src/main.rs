@@ -944,7 +944,7 @@ fn kernel_main<W: Write>(port: &mut W) {
             let fb = framebuffer
                 .map(|i| nebulosa_x86_64::framebuffer::Framebuffer::from_boot(i, hhdm_offset));
             match fb {
-                Some(Some(f)) => {
+                Some(Some(mut f)) => {
                     let bg = f.rgb(16, 24, 48);
                     let fg = f.rgb(240, 240, 240);
                     let acc = f.rgb(80, 160, 255);

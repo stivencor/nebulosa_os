@@ -5,8 +5,13 @@
 //! the physical base; VA = phys + HHDM offset — see kernel_main's
 //! conversion). 32 bpp only in the spike (the reference panel is
 //! 1280x800x32 Rgb); anything else reports honestly.
+//!
+//! NBL-53: the drawing logic itself lives in `hal::gfx::Surface` (pure,
+//! host-tested); this wrapper only owns the raw VA and hands the surface
+//! its byte slice — the single `unsafe` at the arch boundary.
 
 use hal::boot::{FramebufferInfo, PixelFormat};
+use hal::gfx::Surface;
 
 /// A drawing surface over the firmware-mapped framebuffer.
 pub struct Framebuffer {
@@ -43,77 +48,51 @@ impl Framebuffer {
         }
     }
 
-    fn ptr(&self, x: u32, y: u32) -> *mut u32 {
-        // SAFETY (callers): x/y must be inside w/h.
-        (self.va + y as u64 * self.info.stride_bytes() + x as u64 * 4) as *mut u32
+    /// A pure drawing surface over the framebuffer bytes.
+    ///
+    /// # Safety
+    /// The VA range `[va, va + stride_bytes * height)` is the
+    /// firmware-mapped framebuffer (mapped via the HHDM) and this call holds
+    /// the only reference to it for the surface's lifetime.
+    fn surface(&mut self) -> Surface<'_> {
+        let len = self.info.stride_bytes() as usize * self.info.height as usize;
+        // SAFETY: see the contract above; in-place pixel access only.
+        let buf = unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, len) };
+        Surface::new(
+            buf,
+            self.info.width,
+            self.info.height,
+            self.info.stride_bytes() as u32,
+        )
     }
 
-    pub fn write_pixel(&self, x: u32, y: u32, color: u32) {
-        if x < self.info.width && y < self.info.height {
-            // SAFETY: in-bounds pixel on the firmware-mapped framebuffer.
-            unsafe { self.ptr(x, y).write_volatile(color) };
-        }
+    pub fn write_pixel(&mut self, x: u32, y: u32, color: u32) {
+        self.surface().write_pixel(x, y, color);
     }
 
     pub fn read_pixel(&self, x: u32, y: u32) -> u32 {
         if x < self.info.width && y < self.info.height {
-            // SAFETY: in-bounds pixel read.
-            unsafe { self.ptr(x, y).read_volatile() }
+            let p = (self.va + y as u64 * self.info.stride_bytes() + x as u64 * 4) as *mut u32;
+            // SAFETY: in-bounds pixel read on the firmware-mapped framebuffer.
+            unsafe { p.read_volatile() }
         } else {
             0
         }
     }
 
     /// Fills the whole surface with `color`.
-    pub fn clear(&self, color: u32) {
-        self.rect(0, 0, self.info.width, self.info.height, color);
+    pub fn clear(&mut self, color: u32) {
+        self.surface().fill(color);
     }
 
     /// Filled rectangle.
-    pub fn rect(&self, x: u32, y: u32, w: u32, h: u32, color: u32) {
-        for yy in y..(y + h).min(self.info.height) {
-            for xx in x..(x + w).min(self.info.width) {
-                self.write_pixel(xx, yy, color);
-            }
-        }
+    pub fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32) {
+        self.surface().fill_rect(x, y, w, h, color);
     }
 
     /// Renders `s` with the built-in 8x8 glyphs at pixel (x, y). Unknown
     /// characters advance one cell without drawing.
-    pub fn text(&self, s: &str, x: u32, y: u32, color: u32) {
-        for (i, ch) in s.bytes().enumerate() {
-            if let Some(rows) = glyph(ch) {
-                for (row, bits) in rows.iter().enumerate() {
-                    for col in 0..8u32 {
-                        if bits & (0x80 >> col) != 0 {
-                            self.write_pixel(x + i as u32 * 8 + col, y + row as u32, color);
-                        }
-                    }
-                }
-            }
-        }
+    pub fn text(&mut self, s: &str, x: u32, y: u32, color: u32) {
+        self.surface().text(s, x, y, color);
     }
-}
-
-/// Minimal 8x8 glyph set (7 rows of pixels + 1 blank): the characters the
-/// smoke renders. MSB = leftmost pixel.
-fn glyph(ch: u8) -> Option<[u8; 8]> {
-    let g = match ch {
-        b'A' => [0x18, 0x24, 0x42, 0x7E, 0x42, 0x42, 0x42, 0x00],
-        b'B' => [0xFC, 0x42, 0x42, 0x7C, 0x42, 0x42, 0xFC, 0x00],
-        b'E' => [0xFE, 0x40, 0x40, 0x7C, 0x40, 0x40, 0xFE, 0x00],
-        b'L' => [0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x7E, 0x00],
-        b'N' => [0x42, 0x62, 0x52, 0x4A, 0x46, 0x42, 0x42, 0x00],
-        b'O' => [0x3C, 0x42, 0x42, 0x42, 0x42, 0x42, 0x3C, 0x00],
-        b'S' => [0x3C, 0x42, 0x40, 0x3C, 0x02, 0x02, 0x7C, 0x00],
-        b'U' => [0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x3C, 0x00],
-        b'X' => [0x42, 0x24, 0x18, 0x18, 0x18, 0x24, 0x42, 0x00],
-        b'4' => [0x06, 0x0A, 0x12, 0x22, 0x7E, 0x02, 0x02, 0x00],
-        b'6' => [0x1C, 0x22, 0x40, 0x7C, 0x42, 0x42, 0x3C, 0x00],
-        b'8' => [0x3C, 0x42, 0x42, 0x3C, 0x42, 0x42, 0x3C, 0x00],
-        b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00],
-        b' ' => [0x00; 8],
-        _ => return None,
-    };
-    Some(g)
 }
