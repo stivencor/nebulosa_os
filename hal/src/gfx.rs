@@ -149,6 +149,7 @@ impl<'a> Surface<'a> {
 }
 
 /// A window rectangle and its focus state (NBL-57).
+#[derive(Clone, Copy)]
 pub struct Window {
     pub x: u32,
     pub y: u32,

@@ -1023,8 +1023,13 @@ fn kernel_main<W: Write>(port: &mut W) {
                     };
                     draw_window(&mut f.surface(), &w1, &c);
                     draw_window(&mut f.surface(), &w2, &c);
+                    // Per-window content: each window renders its tag in its
+                    // body after every compose.
+                    f.text("A", w1.x + 3, w1.y + 12, c.border);
+                    f.text("B", w2.x + 3, w2.y + 12, c.border);
                     let ok1 = f.read_pixel(45, 45) == c.focused_title
-                        && f.read_pixel(305, 125) == c.idle_title;
+                        && f.read_pixel(305, 125) == c.idle_title
+                        && f.read_pixel(46, 52) == c.border;
                     if !ok1 {
                         let _ = writeln!(port, "[win] FAIL: initial compose");
                         nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
@@ -1035,6 +1040,8 @@ fn kernel_main<W: Write>(port: &mut W) {
                     w2f.focused = true;
                     draw_window(&mut f.surface(), &w1, &c);
                     draw_window(&mut f.surface(), &w2f, &c);
+                    f.text("A", w1.x + 3, w1.y + 12, c.border);
+                    f.text("B", w2.x + 3, w2.y + 12, c.border);
                     let ok2 = f.read_pixel(45, 45) == c.idle_title
                         && f.read_pixel(305, 125) == c.focused_title;
                     if !ok2 {
@@ -1045,6 +1052,34 @@ fn kernel_main<W: Write>(port: &mut W) {
                         port,
                         "[win] compositor smoke passed: 2 windows composed, focus swap verified"
                     );
+                    // NBL-58: keyboard-driven focus - a synthetic 'A' make
+                    // (0x1E) flows through the same ring the IRQ1 handler
+                    // uses; the compositor polls read_event and a Press
+                    // toggles the focus back to w1.
+                    nebulosa_x86_64::keyboard::init();
+                    let fed = nebulosa_x86_64::keyboard::feed_synthetic(&[0x1E]);
+                    let mut kbd_focus_w1 = false;
+                    while let Some(ev) = nebulosa_x86_64::keyboard::read_event() {
+                        if ev.kind == nebulosa_hal::input::KeyEventKind::Press {
+                            w1.focused = true;
+                            let mut w2i = w2;
+                            w2i.focused = false;
+                            draw_window(&mut f.surface(), &w1, &c);
+                            draw_window(&mut f.surface(), &w2i, &c);
+                            f.text("A", w1.x + 3, w1.y + 12, c.border);
+                            f.text("B", w2.x + 3, w2.y + 12, c.border);
+                            kbd_focus_w1 = f.read_pixel(45, 45) == c.focused_title
+                                && f.read_pixel(305, 125) == c.idle_title;
+                        }
+                    }
+                    if fed != 1 || !kbd_focus_w1 {
+                        let _ = writeln!(
+                            port,
+                            "[win] FAIL: keyboard focus (fed={fed} kbd_focus_w1={kbd_focus_w1})"
+                        );
+                        nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                    }
+                    let _ = writeln!(port, "[win] keyboard focus verified ('A' press -> w1)");
                 }
                 Some(None) => {
                     let _ = writeln!(port, "[win] framebuffer bpp != 32 (skipping)");
