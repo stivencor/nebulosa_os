@@ -992,7 +992,70 @@ fn kernel_main<W: Write>(port: &mut W) {
             }
         }
 
-        // ---- [kbd] NBL-36 smoke (x86_64): PS/2 keyboard — synthetic
+        // ---- [win] NBL-57 smoke (x86_64): two windows + compositor v1.
+        // Both windows are composited; a synthetic focus event swaps the
+        // focus and the title-bar colors are re-verified by readback.
+        {
+            let fb = framebuffer
+                .map(|i| nebulosa_x86_64::framebuffer::Framebuffer::from_boot(i, hhdm_offset));
+            match fb {
+                Some(Some(mut f)) => {
+                    use nebulosa_hal::gfx::{draw_window, Window, WindowColors};
+                    let c = WindowColors {
+                        focused_title: f.rgb(80, 160, 255),
+                        idle_title: f.rgb(60, 60, 70),
+                        body: f.rgb(24, 24, 32),
+                        border: f.rgb(200, 200, 200),
+                    };
+                    let mut w1 = Window {
+                        x: 40,
+                        y: 40,
+                        w: 200,
+                        h: 120,
+                        focused: true,
+                    };
+                    let w2 = Window {
+                        x: 300,
+                        y: 120,
+                        w: 200,
+                        h: 120,
+                        focused: false,
+                    };
+                    draw_window(&mut f.surface(), &w1, &c);
+                    draw_window(&mut f.surface(), &w2, &c);
+                    let ok1 = f.read_pixel(45, 45) == c.focused_title
+                        && f.read_pixel(305, 125) == c.idle_title;
+                    if !ok1 {
+                        let _ = writeln!(port, "[win] FAIL: initial compose");
+                        nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                    }
+                    // Synthetic focus event: w2 takes focus.
+                    w1.focused = false;
+                    let mut w2f = w2;
+                    w2f.focused = true;
+                    draw_window(&mut f.surface(), &w1, &c);
+                    draw_window(&mut f.surface(), &w2f, &c);
+                    let ok2 = f.read_pixel(45, 45) == c.idle_title
+                        && f.read_pixel(305, 125) == c.focused_title;
+                    if !ok2 {
+                        let _ = writeln!(port, "[win] FAIL: focus swap");
+                        nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                    }
+                    let _ = writeln!(
+                        port,
+                        "[win] compositor smoke passed: 2 windows composed, focus swap verified"
+                    );
+                }
+                Some(None) => {
+                    let _ = writeln!(port, "[win] framebuffer bpp != 32 (skipping)");
+                }
+                None => {
+                    let _ = writeln!(port, "[win] no framebuffer (skipping, honest)");
+                }
+            }
+        }
+
+        // ---- [kbd] NBL-36 smoke (x86_64): PS/2 keyboard - synthetic
         // scancodes decoded through the hal decoder (host-tested) and
         // buffered via the same path the IRQ1 handler uses.
         {

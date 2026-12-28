@@ -54,7 +54,7 @@ impl Framebuffer {
     /// The VA range `[va, va + stride_bytes * height)` is the
     /// firmware-mapped framebuffer (mapped via the HHDM) and this call holds
     /// the only reference to it for the surface's lifetime.
-    fn surface(&mut self) -> Surface<'_> {
+    pub fn surface(&mut self) -> Surface<'_> {
         let len = self.info.stride_bytes() as usize * self.info.height as usize;
         // SAFETY: see the contract above; in-place pixel access only.
         let buf = unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, len) };
