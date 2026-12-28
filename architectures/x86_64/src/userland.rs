@@ -235,15 +235,16 @@ pub fn set_fb_probe(base_phys: u64, hhdm: u64, checks: [(u64, u32); 4]) {
     unsafe { core::ptr::addr_of_mut!(FB_PROBE).write(Some((base_phys, hhdm, checks))) };
 }
 
-/// The (process, cr2) pair the smoke EXPECTS to fault (NBL-54 isolation):
-/// e.g. process B writing to the framebuffer VA it does not have mapped.
-static mut EXPECTED_FAULT: Option<(usize, u64)> = None;
+/// The (process, cr2, error-code) triple the smoke EXPECTS to fault
+/// (NBL-54 isolation): e.g. process B reading the framebuffer VA it does
+/// not have mapped (user read of a not-present page = error code 0x4).
+static mut EXPECTED_FAULT: Option<(usize, u64, u64)> = None;
 
 /// Registers the expected contained fault, turning its occurrence into a
-/// positive isolation check (cr2 must match exactly).
-pub fn set_expected_fault(proc_id: usize, cr2: u64) {
+/// positive isolation check (cr2 and the error code must match exactly).
+pub fn set_expected_fault(proc_id: usize, cr2: u64, err: u64) {
     // SAFETY: static mut, single-core boot, called before userspace exists.
-    unsafe { core::ptr::addr_of_mut!(EXPECTED_FAULT).write(Some((proc_id, cr2))) };
+    unsafe { core::ptr::addr_of_mut!(EXPECTED_FAULT).write(Some((proc_id, cr2, err))) };
 }
 
 /// Reads the probe pixels through the HHDM and compares them with the
@@ -534,7 +535,7 @@ unsafe fn write_kernel_frame(frame: *mut u64) {
 ///
 /// # Safety
 /// `frame` must point at the faulting iretq frame (see write_kernel_frame).
-pub unsafe fn handle_user_fault(frame: *mut u64, rip: u64, cr2: u64) -> bool {
+pub unsafe fn handle_user_fault(frame: *mut u64, rip: u64, cr2: u64, err: u64) -> bool {
     // SAFETY: statics, single-core, IF=0 in the fault handler.
     unsafe {
         let cur = *core::ptr::addr_of!(PROC_CURRENT);
@@ -554,11 +555,11 @@ pub unsafe fn handle_user_fault(frame: *mut u64, rip: u64, cr2: u64) -> bool {
         // process and CR2 must match exactly (e.g. B writing to the
         // framebuffer VA it does not have mapped).
         let iso_ok = match *core::ptr::addr_of!(EXPECTED_FAULT) {
-            Some((p, c)) => {
-                let m = p == cur && c == cr2;
+            Some((p, c, e)) => {
+                let m = p == cur && c == cr2 && e == err;
                 let _ = writeln!(
                     port,
-                    "[iso] fb access denied: expected proc={} cr2={c:#x} match={m}",
+                    "[iso] fb access denied: expected proc={} cr2={c:#x} err={e:#x} match={m}",
                     if p == 0 { "A" } else { "B" }
                 );
                 m

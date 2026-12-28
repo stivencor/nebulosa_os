@@ -141,6 +141,7 @@ extern "x86-interrupt" fn page_fault_handler(
                 core::ptr::from_mut(&mut stack_frame) as *mut u64,
                 rip,
                 cr2,
+                error_code.bits(),
             )
         };
         if !ok {
