@@ -298,12 +298,12 @@ impl ProcSave {
 /// Multi-process state (NBL-46): two ring-3 processes, cooperative switching
 /// via the yield syscall. Only one process is inside the kernel at a time
 /// (IF=0, single core), so the shared RSP0 stack is safe in this model.
-static mut PROC_SPACES: [Option<crate::paging::AddressSpace>; 2] = [None, None];
-static mut PROC_SAVE: [ProcSave; 2] = [ProcSave::zeroed(), ProcSave::zeroed()];
+static mut PROC_SPACES: [Option<crate::paging::AddressSpace>; 3] = [None, None, None];
+static mut PROC_SAVE: [ProcSave; 3] = [ProcSave::zeroed(), ProcSave::zeroed(), ProcSave::zeroed()];
 static mut PROC_BOOT: Option<crate::paging::AddressSpace> = None;
 static mut PROC_CURRENT: usize = 0;
-static mut PROC_WRITE_COUNTS: [u64; 2] = [0; 2];
-static mut PROC_STARTED: [bool; 2] = [false, false];
+static mut PROC_WRITE_COUNTS: [u64; 3] = [0; 3];
+static mut PROC_STARTED: [bool; 3] = [false, false, false];
 static mut PROC_ENTRY: u64 = 0;
 static mut PROC_STACK_TOP: u64 = 0;
 static mut PROC_USER_CS: u64 = 0;
@@ -314,6 +314,7 @@ static mut PROC_USER_SS: u64 = 0;
 pub fn proc_init(
     a: crate::paging::AddressSpace,
     b: crate::paging::AddressSpace,
+    c: crate::paging::AddressSpace,
     boot: crate::paging::AddressSpace,
     user_sel: &UserSelectors,
     entry: u64,
@@ -323,6 +324,7 @@ pub fn proc_init(
     unsafe {
         *core::ptr::addr_of_mut!(PROC_SPACES[0]) = Some(a);
         *core::ptr::addr_of_mut!(PROC_SPACES[1]) = Some(b);
+        *core::ptr::addr_of_mut!(PROC_SPACES[2]) = Some(c);
         *core::ptr::addr_of_mut!(PROC_BOOT) = Some(boot);
         *core::ptr::addr_of_mut!(PROC_ENTRY) = entry;
         *core::ptr::addr_of_mut!(PROC_STACK_TOP) = stack_top;
@@ -509,6 +511,15 @@ fn terminate_to_kernel(regs: &mut SyscallRegs) {
     }
 }
 
+/// The smoke's process names (A/B/C for N=3).
+fn proc_name(i: usize) -> &'static str {
+    match i {
+        0 => "A",
+        1 => "B",
+        _ => "C",
+    }
+}
+
 /// Rewrites a CPU-pushed iretq frame `[RIP, CS, RFLAGS, RSP, SS]` at `frame`
 /// to land in the kernel tail (`x86_64_user_resume`).
 ///
@@ -539,13 +550,12 @@ pub unsafe fn handle_user_fault(frame: *mut u64, rip: u64, cr2: u64, err: u64) -
     // SAFETY: statics, single-core, IF=0 in the fault handler.
     unsafe {
         let cur = *core::ptr::addr_of!(PROC_CURRENT);
-        let other = 1 - cur;
         let counts = core::ptr::addr_of_mut!(PROC_WRITE_COUNTS).as_mut().unwrap();
         let mut port = serial::serial();
         let _ = writeln!(
             port,
             "[fault] proc {} page fault (rip={rip:#x} cr2={cr2:#x}) - process terminated",
-            if cur == 0 { "A" } else { "B" }
+            proc_name(cur)
         );
         // NBL-54: verify the userspace framebuffer writes on this exit path
         // too (the faulting process may terminate the smoke first).
@@ -560,14 +570,16 @@ pub unsafe fn handle_user_fault(frame: *mut u64, rip: u64, cr2: u64, err: u64) -
                 let _ = writeln!(
                     port,
                     "[iso] fb access denied: expected proc={} cr2={c:#x} err={e:#x} match={m}",
-                    if p == 0 { "A" } else { "B" }
+                    proc_name(p)
                 );
                 m
             }
             None => true,
         };
+        // Every OTHER process must have met the write quota.
+        let others_done = (0..3).all(|i| i == cur || counts[i] >= 2);
         write_kernel_frame(frame);
-        counts[other] >= 3 && fb_ok && iso_ok
+        others_done && fb_ok && iso_ok
     }
 }
 
@@ -586,20 +598,17 @@ extern "C" fn syscall_dispatch(regs: &mut SyscallRegs) {
             // process's page tables protect kernel memory).
             let n = with_user_access(|| unsafe { (ptr as *const u64).read_volatile() });
             // SAFETY: statics, single-core, IF=0 in the dispatcher.
-            let (cur, both_done) = unsafe {
+            let (cur, all_done) = unsafe {
                 let cur = *core::ptr::addr_of!(PROC_CURRENT);
                 let counts = core::ptr::addr_of_mut!(PROC_WRITE_COUNTS).as_mut().unwrap();
                 counts[cur] += 1;
-                (cur, counts[0] >= 3 && counts[1] >= 3)
+                let all = (0..3).all(|i| counts[i] >= 2);
+                (cur, all)
             };
             let mut port = serial::serial();
-            let _ = writeln!(
-                port,
-                "[user] proc {} write n={n}",
-                if cur == 0 { "A" } else { "B" }
-            );
+            let _ = writeln!(port, "[user] proc {} write n={n}", proc_name(cur));
             set_return(regs, n);
-            if both_done {
+            if all_done {
                 // NBL-54: verify the userspace framebuffer writes before
                 // ending the smoke.
                 let ok = fb_verify();
@@ -640,7 +649,7 @@ extern "C" fn syscall_dispatch(regs: &mut SyscallRegs) {
                     regs: *regs,
                     frame: f,
                 };
-                let next = 1 - cur;
+                let next = (cur + 1) % 3;
                 if !PROC_STARTED[next] {
                     // Craft the initial ring-3 frame for the first run.
                     let entry = *core::ptr::addr_of!(PROC_ENTRY);

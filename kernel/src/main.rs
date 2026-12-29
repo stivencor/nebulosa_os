@@ -1029,16 +1029,25 @@ fn kernel_main<W: Write>(port: &mut W) {
                                 h: 120,
                                 focused: false,
                             },
+                            Window {
+                                x: 560,
+                                y: 200,
+                                w: 200,
+                                h: 120,
+                                focused: false,
+                            },
                         ],
-                        labels: *b"AB",
+                        labels: *b"ABC",
                     };
                     draw_desktop(&mut f.surface(), &d, &c);
                     // Initial state: taskbar, button A focused, window titles.
                     let ok1 = f.read_pixel(140, 784) == c.taskbar
                         && f.read_pixel(6, 788) == c.button_focused
                         && f.read_pixel(86, 788) == c.button_idle
+                        && f.read_pixel(144, 788) == c.button_idle
                         && f.read_pixel(45, 45) == c.focused_title
-                        && f.read_pixel(305, 125) == c.idle_title;
+                        && f.read_pixel(305, 125) == c.idle_title
+                        && f.read_pixel(565, 205) == c.idle_title;
                     if !ok1 {
                         let _ = writeln!(
                             port,
@@ -1066,23 +1075,26 @@ fn kernel_main<W: Write>(port: &mut W) {
                         }
                         match ev.code {
                             nebulosa_hal::input::KeyCode::T => {
-                                d.windows[0].focused = !d.windows[0].focused;
-                                d.windows[1].focused = !d.windows[0].focused;
+                                // Cycle the focus: current -> next (N=3).
+                                let cur = d.windows.iter().position(|w| w.focused).unwrap_or(0);
+                                d.windows[cur].focused = false;
+                                let next = (cur + 1) % 3;
+                                d.windows[next].focused = true;
                             }
                             nebulosa_hal::input::KeyCode::A => {
-                                let i = if d.windows[0].focused { 0 } else { 1 };
+                                let i = d.windows.iter().position(|w| w.focused).unwrap_or(0);
                                 d.windows[i].x = d.windows[i].x.saturating_sub(8);
                             }
                             nebulosa_hal::input::KeyCode::D => {
-                                let i = if d.windows[0].focused { 0 } else { 1 };
+                                let i = d.windows.iter().position(|w| w.focused).unwrap_or(0);
                                 d.windows[i].x += 8;
                             }
                             nebulosa_hal::input::KeyCode::W => {
-                                let i = if d.windows[0].focused { 0 } else { 1 };
+                                let i = d.windows.iter().position(|w| w.focused).unwrap_or(0);
                                 d.windows[i].y = d.windows[i].y.saturating_sub(8);
                             }
                             nebulosa_hal::input::KeyCode::S => {
-                                let i = if d.windows[0].focused { 0 } else { 1 };
+                                let i = d.windows.iter().position(|w| w.focused).unwrap_or(0);
                                 d.windows[i].y += 8;
                             }
                             _ => {}
@@ -1103,7 +1115,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                     }
                     let _ = writeln!(
                         port,
-                        "[desktop] smoke passed: taskbar + 2 windows + focus/drag verified"
+                        "[desktop] smoke passed: taskbar + 3 windows + focus/drag verified"
                     );
                     // NBL-62: mouse cursor - synthetic PS/2 packets through
                     // the same decode path the IRQ12 handler uses. The cursor
@@ -1537,6 +1549,46 @@ fn kernel_main<W: Write>(port: &mut W) {
                 ]
             };
 
+            // Process C (the "app", NBL-65): writes its own mark (0xCAFE)
+            // and verifies it by reading it back - if its data page were
+            // shared with another process, the check would fault into the
+            // contained-fault path and fail the smoke. Then write+yield.
+            // +0   mov qword [DATA], 0xCAFE   (11)
+            // +11  mov rax, [DATA]            (8)
+            // +19  cmp rax, 0xCAFE            (7)
+            // +25  jne bad                    (2)
+            // +27  inc qword [DATA]           (8)  [loop]
+            // +35  mov eax, 1                 (5)
+            // +40  mov rdi, DATA              (10)
+            // +50  int 0x80 (write)           (2)
+            // +52  mov eax, 6 (yield)         (5)
+            // +57  int 0x80                   (2)
+            // +59  jmp loop                   (2)
+            // bad @ +61
+            static USER_CODE_C: [u8; 71] = {
+                let d32 = (USER_DATA_VA as u32).to_le_bytes();
+                [
+                    0xC7, 0x04, 0x25, d32[0], d32[1], d32[2], d32[3], 0xFE, 0xCA, 0x00,
+                    0x00, // +0  mov qword [DATA], 0xCAFE
+                    0x48, 0x8B, 0x04, 0x25, d32[0], d32[1], d32[2], d32[3],
+                    // +11 mov rax, [DATA]
+                    0x48, 0x3D, 0xFE, 0xCA, 0x00, 0x00, // +19 cmp rax, 0xCAFE
+                    0x75, 0x22, // +26 jne bad (+62)
+                    0x48, 0xFF, 0x04, 0x25, d32[0], d32[1], d32[2], d32[3],
+                    // +28 inc qword [DATA] [loop]
+                    0xB8, 0x01, 0x00, 0x00, 0x00, // +36 mov eax, 1
+                    0x48, 0xBF, d32[0], d32[1], d32[2], d32[3], 0x00, 0x00, 0x00,
+                    0x00, // +41 mov rdi, DATA
+                    0xCD, 0x80, // +51 int 0x80 (write)
+                    0xB8, 0x06, 0x00, 0x00, 0x00, // +53 mov eax, 6 (yield)
+                    0xCD, 0x80, // +58
+                    0xEB, 0xDE, // +60 jmp loop (+28)
+                    0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
+                    // +62 bad: mov rax, [0]
+                    0xEB, 0xF6, // +70 jmp bad
+                ]
+            };
+
             // The boot tables, restored by the kernel tail after termination.
             let boot = nebulosa_x86_64::paging::AddressSpace::current();
             let as_a = match nebulosa_x86_64::paging::AddressSpace::from_active(
@@ -1565,10 +1617,22 @@ fn kernel_main<W: Write>(port: &mut W) {
             let name = b"hello.txt";
             data_b[72..80].copy_from_slice(&name[0..8]);
             data_b[80] = name[8];
+            // C (the app, NBL-65): its own address space and data page.
+            let as_c = match nebulosa_x86_64::paging::AddressSpace::from_active(
+                hhdm_offset,
+                &mut frames,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = writeln!(port, "[procs] FAIL: from_active c: {e:?}");
+                    nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                }
+            };
 
             for (space, code, data) in [
                 (&as_a, &USER_CODE_A[..], &[0u8; 8][..]),
                 (&as_b, &USER_CODE_B[..], &data_b[..]),
+                (&as_c, &USER_CODE_C[..], &[0u8; 8][..]),
             ] {
                 if let Err(e) =
                     space.map_user_bytes(hhdm_offset, USER_CODE_VA, code, true, &mut frames)
@@ -1607,7 +1671,7 @@ fn kernel_main<W: Write>(port: &mut W) {
             }
             let _ = writeln!(
                 port,
-                "[procs] W^X verified: code RX, data RW+NX (both processes)"
+                "[procs] W^X verified: code RX, data RW+NX (all processes)"
             );
             // NBL-54: map the GOP framebuffer into A's address space at
             // USER_FB_VA (RW, NX, user). The GOP fb is physically contiguous
@@ -1654,6 +1718,7 @@ fn kernel_main<W: Write>(port: &mut W) {
             nebulosa_x86_64::userland::proc_init(
                 as_a,
                 as_b,
+                as_c,
                 boot,
                 &user,
                 USER_CODE_VA,
