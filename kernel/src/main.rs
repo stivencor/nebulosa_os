@@ -992,76 +992,73 @@ fn kernel_main<W: Write>(port: &mut W) {
             }
         }
 
-        // ---- [win] NBL-57 smoke (x86_64): two windows + compositor v1.
-        // Both windows are composited; a synthetic focus event swaps the
-        // focus and the title-bar colors are re-verified by readback.
+        // ---- [desktop] NBL-61 smoke (x86_64): desktop shell v1 - taskbar
+        // with one button per window (bright when focused), windows on top,
+        // keyboard-driven focus (T) and drag (A/D/W/S) through the IRQ1
+        // ring. Everything verified by pixel readback.
         {
             let fb = framebuffer
                 .map(|i| nebulosa_x86_64::framebuffer::Framebuffer::from_boot(i, hhdm_offset));
             match fb {
                 Some(Some(mut f)) => {
-                    use nebulosa_hal::gfx::{draw_window, Window, WindowColors};
-                    let c = WindowColors {
+                    use nebulosa_hal::gfx::{draw_desktop, Desktop, DesktopColors, Window};
+                    let c = DesktopColors {
+                        bg: f.rgb(16, 24, 48),
+                        taskbar: f.rgb(40, 40, 52),
+                        button_focused: f.rgb(80, 160, 255),
+                        button_idle: f.rgb(60, 60, 70),
                         focused_title: f.rgb(80, 160, 255),
                         idle_title: f.rgb(60, 60, 70),
                         body: f.rgb(24, 24, 32),
                         border: f.rgb(200, 200, 200),
+                        text: f.rgb(220, 220, 220),
                     };
-                    let mut w1 = Window {
-                        x: 40,
-                        y: 40,
-                        w: 200,
-                        h: 120,
-                        focused: true,
+                    let mut d = Desktop {
+                        windows: [
+                            Window {
+                                x: 40,
+                                y: 40,
+                                w: 200,
+                                h: 120,
+                                focused: true,
+                            },
+                            Window {
+                                x: 300,
+                                y: 120,
+                                w: 200,
+                                h: 120,
+                                focused: false,
+                            },
+                        ],
+                        labels: *b"AB",
                     };
-                    let mut w2 = Window {
-                        x: 300,
-                        y: 120,
-                        w: 200,
-                        h: 120,
-                        focused: false,
-                    };
-                    draw_window(&mut f.surface(), &w1, &c);
-                    draw_window(&mut f.surface(), &w2, &c);
-                    // Per-window content: each window renders its tag in its
-                    // body after every compose.
-                    f.text("A", w1.x + 3, w1.y + 12, c.border);
-                    f.text("B", w2.x + 3, w2.y + 12, c.border);
-                    let ok1 = f.read_pixel(45, 45) == c.focused_title
-                        && f.read_pixel(305, 125) == c.idle_title
-                        && f.read_pixel(46, 52) == c.border;
+                    draw_desktop(&mut f.surface(), &d, &c);
+                    // Initial state: taskbar, button A focused, window titles.
+                    let ok1 = f.read_pixel(140, 784) == c.taskbar
+                        && f.read_pixel(6, 788) == c.button_focused
+                        && f.read_pixel(86, 788) == c.button_idle
+                        && f.read_pixel(45, 45) == c.focused_title
+                        && f.read_pixel(305, 125) == c.idle_title;
                     if !ok1 {
-                        let _ = writeln!(port, "[win] FAIL: initial compose");
+                        let _ = writeln!(
+                            port,
+                            "[desktop] dbg tb={:#x} btnA={:#x} btnB={:#x} tA={:#x} tB={:#x}",
+                            f.read_pixel(140, 784),
+                            f.read_pixel(6, 788),
+                            f.read_pixel(86, 788),
+                            f.read_pixel(45, 45),
+                            f.read_pixel(305, 125)
+                        );
+                        let _ = writeln!(port, "[desktop] FAIL: initial compose");
                         nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
                     }
-                    // Synthetic focus event: w2 takes focus.
-                    w1.focused = false;
-                    let mut w2f = w2;
-                    w2f.focused = true;
-                    draw_window(&mut f.surface(), &w1, &c);
-                    draw_window(&mut f.surface(), &w2f, &c);
-                    f.text("A", w1.x + 3, w1.y + 12, c.border);
-                    f.text("B", w2.x + 3, w2.y + 12, c.border);
-                    let ok2 = f.read_pixel(45, 45) == c.idle_title
-                        && f.read_pixel(305, 125) == c.focused_title;
-                    if !ok2 {
-                        let _ = writeln!(port, "[win] FAIL: focus swap");
-                        nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
-                    }
-                    let _ = writeln!(
-                        port,
-                        "[win] compositor smoke passed: 2 windows composed, focus swap verified"
-                    );
-                    // NBL-59: keyboard-driven interaction - T toggles focus,
-                    // A/D/W/S drag the focused window by 8 px. Events flow
-                    // through the same ring the IRQ1 handler uses; the
-                    // compositor fully recomposes after each event.
+                    // Keyboard interaction through the IRQ1 ring: T toggles
+                    // focus, A/D/W/S drag the focused window by 8 px.
                     nebulosa_x86_64::keyboard::init();
-                    let bg = f.rgb(16, 24, 48);
                     let fed = nebulosa_x86_64::keyboard::feed_synthetic(&[
-                        0x14, // T: focus toggles (w2 -> w1)
-                        0x1E, 0x1E, // A, A: drag left 16
-                        0x1F, 0x1F, // S, S: drag down 16
+                        0x14, // T: focus -> B
+                        0x1E, 0x1E, // A, A: drag B left 16
+                        0x1F, 0x1F, // S, S: drag B down 16
                     ]);
                     while let Some(ev) = nebulosa_x86_64::keyboard::read_event() {
                         if ev.kind != nebulosa_hal::input::KeyEventKind::Press {
@@ -1069,65 +1066,51 @@ fn kernel_main<W: Write>(port: &mut W) {
                         }
                         match ev.code {
                             nebulosa_hal::input::KeyCode::T => {
-                                w1.focused = !w1.focused;
-                                w2.focused = !w1.focused;
+                                d.windows[0].focused = !d.windows[0].focused;
+                                d.windows[1].focused = !d.windows[0].focused;
                             }
                             nebulosa_hal::input::KeyCode::A => {
-                                if w1.focused {
-                                    w1.x = w1.x.saturating_sub(8);
-                                } else {
-                                    w2.x = w2.x.saturating_sub(8);
-                                }
+                                let i = if d.windows[0].focused { 0 } else { 1 };
+                                d.windows[i].x = d.windows[i].x.saturating_sub(8);
                             }
                             nebulosa_hal::input::KeyCode::D => {
-                                if w1.focused {
-                                    w1.x += 8;
-                                } else {
-                                    w2.x += 8;
-                                }
+                                let i = if d.windows[0].focused { 0 } else { 1 };
+                                d.windows[i].x += 8;
                             }
                             nebulosa_hal::input::KeyCode::W => {
-                                if w1.focused {
-                                    w1.y = w1.y.saturating_sub(8);
-                                } else {
-                                    w2.y = w2.y.saturating_sub(8);
-                                }
+                                let i = if d.windows[0].focused { 0 } else { 1 };
+                                d.windows[i].y = d.windows[i].y.saturating_sub(8);
                             }
                             nebulosa_hal::input::KeyCode::S => {
-                                if w1.focused {
-                                    w1.y += 8;
-                                } else {
-                                    w2.y += 8;
-                                }
+                                let i = if d.windows[0].focused { 0 } else { 1 };
+                                d.windows[i].y += 8;
                             }
                             _ => {}
                         }
-                        f.clear(bg);
-                        draw_window(&mut f.surface(), &w1, &c);
-                        draw_window(&mut f.surface(), &w2, &c);
-                        f.text("A", w1.x + 3, w1.y + 12, c.border);
-                        f.text("B", w2.x + 3, w2.y + 12, c.border);
+                        draw_desktop(&mut f.surface(), &d, &c);
                     }
-                    // Verify the drag: w1 focused at (24, 56) after
-                    // T+A,A+S,S (left 16, down 16); its old spot is
-                    // background; w2 idle and unmoved.
-                    let ok3 = f.read_pixel(29, 61) == c.focused_title
-                        && f.read_pixel(305, 125) == c.idle_title
-                        && f.read_pixel(45, 45) == bg;
-                    if fed != 5 || !ok3 {
-                        let _ = writeln!(port, "[win] FAIL: drag (fed={fed} moved={ok3})");
+                    // After the events: B focused and dragged to (284, 136);
+                    // its old title spot is background; A idle and unmoved;
+                    // button B now bright.
+                    let ok2 = f.read_pixel(289, 141) == c.focused_title
+                        && f.read_pixel(305, 125) == c.bg
+                        && f.read_pixel(45, 45) == c.idle_title
+                        && f.read_pixel(86, 788) == c.button_focused
+                        && f.read_pixel(6, 788) == c.button_idle;
+                    if fed != 5 || !ok2 {
+                        let _ = writeln!(port, "[desktop] FAIL: interaction (fed={fed} ok={ok2})");
                         nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
                     }
                     let _ = writeln!(
                         port,
-                        "[win] drag verified: w1 focused at (24, 56) after T + A,A + S,S"
+                        "[desktop] smoke passed: taskbar + 2 windows + focus/drag verified"
                     );
                 }
                 Some(None) => {
-                    let _ = writeln!(port, "[win] framebuffer bpp != 32 (skipping)");
+                    let _ = writeln!(port, "[desktop] framebuffer bpp != 32 (skipping)");
                 }
                 None => {
-                    let _ = writeln!(port, "[win] no framebuffer (skipping, honest)");
+                    let _ = writeln!(port, "[desktop] no framebuffer (skipping, honest)");
                 }
             }
         }

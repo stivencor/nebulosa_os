@@ -204,6 +204,74 @@ pub fn draw_window(surf: &mut Surface, win: &Window, c: &WindowColors) {
     }
 }
 
+/// Taskbar height in pixels.
+pub const TASKBAR_H: u32 = 16;
+/// Taskbar button size (width x height).
+pub const BUTTON_W: u32 = 64;
+pub const BUTTON_H: u32 = 12;
+
+/// The desktop state (NBL-61): N windows with a 1-char label each.
+pub struct Desktop<const N: usize> {
+    pub windows: [Window; N],
+    pub labels: [u8; N],
+}
+
+/// Channel colors for the whole desktop.
+pub struct DesktopColors {
+    pub bg: u32,
+    pub taskbar: u32,
+    pub button_focused: u32,
+    pub button_idle: u32,
+    pub focused_title: u32,
+    pub idle_title: u32,
+    pub body: u32,
+    pub border: u32,
+    pub text: u32,
+}
+
+/// Composites the desktop: background, taskbar with one button per window
+/// (bright when its window is focused, label inside), then the windows on
+/// top with their per-window content labels.
+pub fn draw_desktop<const N: usize>(surf: &mut Surface, d: &Desktop<N>, c: &DesktopColors) {
+    surf.fill(c.bg);
+    let ty = surf.height() - TASKBAR_H;
+    surf.fill_rect(0, ty, surf.width(), TASKBAR_H, c.taskbar);
+    for (i, w) in d.windows.iter().enumerate() {
+        // Taskbar button: bright when this window is focused.
+        let bx = i as u32 * (BUTTON_W + 4) + 2;
+        let focused = w.focused;
+        surf.fill_rect(
+            bx,
+            ty + 2,
+            BUTTON_W,
+            BUTTON_H,
+            if focused {
+                c.button_focused
+            } else {
+                c.button_idle
+            },
+        );
+        // Button label.
+        let label = [d.labels[i]];
+        if let Ok(st) = core::str::from_utf8(&label) {
+            surf.text(st, bx + 4, ty + 4, c.text);
+        }
+        // The window itself, on top of the taskbar layer, with its content
+        // label in the body.
+        let wc = WindowColors {
+            focused_title: c.focused_title,
+            idle_title: c.idle_title,
+            body: c.body,
+            border: c.border,
+        };
+        draw_window(surf, w, &wc);
+        let content = [d.labels[i]];
+        if let Ok(st) = core::str::from_utf8(&content) {
+            surf.text(st, w.x + 3, w.y + 12, c.text);
+        }
+    }
+}
+
 /// Minimal 8x8 glyph set (7 rows of pixels + 1 blank): the characters the
 /// smokes render. MSB = leftmost pixel. Hand-authored — letterforms are
 /// approximate (documented in NBL-53).
@@ -333,6 +401,106 @@ mod tests {
         assert_eq!(s.read_pixel(6, 6), 0x10);
         // Body below the title bar.
         assert_eq!(s.read_pixel(6, 15), 0x30);
+    }
+
+    #[test]
+    fn draw_desktop_taskbar_and_buttons() {
+        let mut s = surf(160, 40);
+        let c = DesktopColors {
+            bg: 0x01,
+            taskbar: 0x02,
+            button_focused: 0x03,
+            button_idle: 0x04,
+            focused_title: 0x05,
+            idle_title: 0x06,
+            body: 0x07,
+            border: 0x08,
+            text: 0x09,
+        };
+        let d = Desktop {
+            windows: [
+                Window {
+                    x: 2,
+                    y: 2,
+                    w: 20,
+                    h: 16,
+                    focused: true,
+                },
+                Window {
+                    x: 30,
+                    y: 2,
+                    w: 20,
+                    h: 16,
+                    focused: false,
+                },
+            ],
+            labels: [b'A', b'B'],
+        };
+        draw_desktop(&mut s, &d, &c);
+        // Background filled.
+        assert_eq!(
+            s.read_pixel(60, 4),
+            0x01,
+            "bg60x4={:#x}",
+            s.read_pixel(60, 4)
+        );
+        // Taskbar strip at the bottom (y 24..40 for height 40).
+        assert_eq!(
+            s.read_pixel(140, 30),
+            0x02,
+            "tb={:#x}",
+            s.read_pixel(140, 30)
+        );
+        // Button A (focused, bright) at (2, 26); button B idle at (70? clipped).
+        assert_eq!(s.read_pixel(4, 28), 0x03, "btnA={:#x}", s.read_pixel(4, 28));
+        // Window A title bar: focused_title at (4, 4) (y+2 within the title).
+        assert_eq!(s.read_pixel(4, 4), 0x05, "wA={:#x}", s.read_pixel(4, 4));
+        // Window B title bar: idle.
+        assert_eq!(s.read_pixel(32, 4), 0x06, "wB={:#x}", s.read_pixel(32, 4));
+    }
+
+    #[test]
+    fn draw_desktop_focus_moves_button_highlight() {
+        let mut s = surf(160, 40);
+        let c = DesktopColors {
+            bg: 0x01,
+            taskbar: 0x02,
+            button_focused: 0x03,
+            button_idle: 0x04,
+            focused_title: 0x05,
+            idle_title: 0x06,
+            body: 0x07,
+            border: 0x08,
+            text: 0x09,
+        };
+        let mut d = Desktop {
+            windows: [
+                Window {
+                    x: 2,
+                    y: 2,
+                    w: 20,
+                    h: 16,
+                    focused: true,
+                },
+                Window {
+                    x: 30,
+                    y: 2,
+                    w: 20,
+                    h: 16,
+                    focused: false,
+                },
+            ],
+            labels: [b'A', b'B'],
+        };
+        draw_desktop(&mut s, &d, &c);
+        assert_eq!(s.read_pixel(4, 28), 0x03); // A focused
+        assert_eq!(s.read_pixel(72, 28), 0x04); // B idle
+                                                // Focus swap + recompose.
+        d.windows[0].focused = false;
+        d.windows[1].focused = true;
+        draw_desktop(&mut s, &d, &c);
+        assert_eq!(s.read_pixel(4, 28), 0x04); // A now idle
+        assert_eq!(s.read_pixel(72, 28), 0x03); // B now focused
     }
 
     #[test]
