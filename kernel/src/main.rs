@@ -1105,6 +1105,38 @@ fn kernel_main<W: Write>(port: &mut W) {
                         port,
                         "[desktop] smoke passed: taskbar + 2 windows + focus/drag verified"
                     );
+                    // NBL-62: mouse cursor - synthetic PS/2 packets through
+                    // the same decode path the IRQ12 handler uses. The cursor
+                    // (4x4 square) is drawn last by the compositor.
+                    nebulosa_x86_64::mouse::init();
+                    nebulosa_x86_64::mouse::feed_synthetic([0x08, 0x28, 0x14]); // (+40, +20)
+                    let red = f.rgb(255, 80, 80);
+                    let (mx, my) = nebulosa_x86_64::mouse::pos();
+                    f.surface().fill_rect(mx, my, 4, 4, red);
+                    let okm = f.read_pixel(mx + 1, my + 1) == f.rgb(255, 80, 80)
+                        && f.read_pixel(640, 400) != f.rgb(255, 80, 80);
+                    // Saturation: three (-255, -255) packets clamp to (0, 0).
+                    for _ in 0..3 {
+                        nebulosa_x86_64::mouse::feed_synthetic([0x38, 0x01, 0x01]);
+                    }
+                    let (mx2, my2) = nebulosa_x86_64::mouse::pos();
+                    f.clear(c.bg);
+                    f.surface().fill_rect(mx2, my2, 4, 4, red);
+                    let oks = f.read_pixel(mx2 + 1, my2 + 1) == red && f.read_pixel(mx, my) == c.bg;
+                    if !okm || !oks || mx2 != 0 || my2 != 0 {
+                        let _ = writeln!(
+                            port,
+                            "[desktop] FAIL: mouse (okm={okm} oks={oks} pos={mx2},{my2} c11={:#x} old={:#x} bg={:#x})",
+                            f.read_pixel(1, 1),
+                            f.read_pixel(mx, my),
+                            c.bg
+                        );
+                        nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                    }
+                    let _ = writeln!(
+                        port,
+                        "[desktop] mouse verified: cursor at ({mx2},{my2}) after saturating move"
+                    );
                 }
                 Some(None) => {
                     let _ = writeln!(port, "[desktop] framebuffer bpp != 32 (skipping)");
