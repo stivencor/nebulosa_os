@@ -1137,6 +1137,32 @@ fn kernel_main<W: Write>(port: &mut W) {
                         port,
                         "[desktop] mouse verified: cursor at ({mx2},{my2}) after saturating move"
                     );
+                    // NBL-63: terminal v1 - 5 one-glyph lines, 3 visible,
+                    // rendered in w1's body (w1 is at (24, 56) after the
+                    // drag; body starts at y+9). Scroll verified by
+                    // readback of the glyph at the top row.
+                    let mut term = nebulosa_hal::gfx::Term::new(*b"ABELN", 3);
+                    let tcol = c.text;
+                    let (tx, ty) = (d.windows[0].x + 4, d.windows[0].y + 12);
+                    term.render(&mut f.surface(), tx, ty, tcol);
+                    let s0 = f.read_pixel(tx + 3, ty) == tcol; // 'A' col 3
+                    term.scroll_down();
+                    term.scroll_down();
+                    term.render(&mut f.surface(), tx, ty, tcol);
+                    let s2 = f.read_pixel(tx, ty) == tcol; // 'E' col 0
+                    term.scroll_down();
+                    term.scroll_down();
+                    term.scroll_down();
+                    term.render(&mut f.surface(), tx, ty, tcol);
+                    let sat = term.scroll() == 2 && f.read_pixel(tx + 1, ty) == tcol; // 'E' still top
+                    if !s0 || !s2 || !sat {
+                        let _ = writeln!(port, "[term] FAIL: scroll (s0={s0} s2={s2} sat={sat})");
+                        nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                    }
+                    let _ = writeln!(
+                        port,
+                        "[term] terminal smoke passed: 5 lines, 3 visible, scroll saturated"
+                    );
                 }
                 Some(None) => {
                     let _ = writeln!(port, "[desktop] framebuffer bpp != 32 (skipping)");
