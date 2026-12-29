@@ -15,6 +15,7 @@ pub mod context;
 pub mod framebuffer;
 pub mod interrupts;
 pub mod keyboard;
+pub mod mouse;
 pub mod paging;
 pub mod serial;
 pub mod storage;
