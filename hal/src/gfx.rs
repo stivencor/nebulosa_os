@@ -272,6 +272,53 @@ pub fn draw_desktop<const N: usize>(surf: &mut Surface, d: &Desktop<N>, c: &Desk
     }
 }
 
+/// A scrollable one-glyph-per-line terminal (NBL-63 v1): `R` lines, the
+/// last `visible` of the scroll window rendered into a window body. The
+/// scroll saturates so the last page stays put.
+pub struct Term<const R: usize> {
+    lines: [u8; R],
+    scroll: usize,
+    visible: usize,
+}
+
+impl<const R: usize> Term<R> {
+    /// Builds the terminal from `R` single-glyph lines showing `visible` at
+    /// a time (clamped to `R`).
+    pub fn new(lines: [u8; R], visible: usize) -> Self {
+        Term {
+            lines,
+            scroll: 0,
+            visible: visible.clamp(1, R),
+        }
+    }
+
+    /// Scrolls one line down; saturates at the last page.
+    pub fn scroll_down(&mut self) {
+        if self.scroll + self.visible < R {
+            self.scroll += 1;
+        }
+    }
+
+    /// Scrolls one line up; saturates at the first page.
+    pub fn scroll_up(&mut self) {
+        self.scroll = self.scroll.saturating_sub(1);
+    }
+
+    pub fn scroll(&self) -> usize {
+        self.scroll
+    }
+
+    /// Renders the visible lines (one glyph per row) at (x, y).
+    pub fn render(&self, surf: &mut Surface, x: u32, y: u32, fg: u32) {
+        for i in 0..self.visible {
+            let line = self.lines[self.scroll + i];
+            if let Some(g) = glyph(line) {
+                surf.blit_glyph(x, y + i as u32 * GLYPH_H, fg, &g);
+            }
+        }
+    }
+}
+
 /// Minimal 8x8 glyph set (7 rows of pixels + 1 blank): the characters the
 /// smokes render. MSB = leftmost pixel. Hand-authored — letterforms are
 /// approximate (documented in NBL-53).
@@ -372,6 +419,57 @@ mod tests {
         assert!(glyph(b'A').is_some());
         assert!(glyph(b' ').is_some());
         assert!(glyph(b'?').is_none());
+    }
+
+    #[test]
+    fn term_renders_visible_lines_in_order() {
+        let mut s = surf(16, 32);
+        let t = Term::new([b'A', b'B', b'E', b'L', b'N'], 3);
+        t.render(&mut s, 0, 0, 0xFF);
+        // Row 0 = line 'A' (glyph row 0 = 0x18: col 3 set, col 0 clear).
+        assert_eq!(s.read_pixel(3, 0), 0xFF);
+        assert_eq!(s.read_pixel(0, 0), 0);
+        // Row 1 = line 'B' (0xFC: col 0 set).
+        assert_eq!(s.read_pixel(0, 8), 0xFF);
+        // Row 2 = line 'E' (0xFE: col 0 set).
+        assert_eq!(s.read_pixel(0, 16), 0xFF);
+    }
+
+    #[test]
+    fn term_scroll_moves_the_window_and_saturates() {
+        let mut s = surf(16, 32);
+        let mut t = Term::new([b'A', b'B', b'E', b'L', b'N'], 3);
+        t.scroll_down();
+        t.scroll_down();
+        assert_eq!(t.scroll(), 2);
+        t.render(&mut s, 0, 0, 0xFF);
+        // The top visible line is now 'E' (col 0 set) and 'A' is gone.
+        assert_eq!(s.read_pixel(0, 0), 0xFF);
+        assert_eq!(s.read_pixel(3, 0), 0xFF); // 'E' cols 0-6
+                                              // Saturate: three more downs keep the last page (lines 2-4).
+        t.scroll_down();
+        t.scroll_down();
+        t.scroll_down();
+        assert_eq!(t.scroll(), 2);
+        t.render(&mut s, 0, 0, 0xFF);
+        // The top visible line is 'E' (lines[2], 0xFE: cols 0-6 set).
+        assert_eq!(s.read_pixel(0, 0), 0xFF);
+        assert_eq!(s.read_pixel(1, 0), 0xFF);
+        // The middle line is 'L' (0x40: col 1 set).
+        assert_eq!(s.read_pixel(1, 8), 0xFF);
+        // The bottom visible line is 'N' (last line, 0x42: col 1 set).
+        assert_eq!(s.read_pixel(1, 16), 0xFF);
+    }
+
+    #[test]
+    fn term_scroll_up_saturates_at_top() {
+        let mut t = Term::new([b'A', b'B', b'E'], 2);
+        t.scroll_up();
+        assert_eq!(t.scroll(), 0);
+        t.scroll_down();
+        assert_eq!(t.scroll(), 1);
+        t.scroll_up();
+        assert_eq!(t.scroll(), 0);
     }
 
     fn win_colors() -> WindowColors {
