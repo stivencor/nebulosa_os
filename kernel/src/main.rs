@@ -1014,7 +1014,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                         h: 120,
                         focused: true,
                     };
-                    let w2 = Window {
+                    let mut w2 = Window {
                         x: 300,
                         y: 120,
                         w: 200,
@@ -1052,34 +1052,76 @@ fn kernel_main<W: Write>(port: &mut W) {
                         port,
                         "[win] compositor smoke passed: 2 windows composed, focus swap verified"
                     );
-                    // NBL-58: keyboard-driven focus - a synthetic 'A' make
-                    // (0x1E) flows through the same ring the IRQ1 handler
-                    // uses; the compositor polls read_event and a Press
-                    // toggles the focus back to w1.
+                    // NBL-59: keyboard-driven interaction - T toggles focus,
+                    // A/D/W/S drag the focused window by 8 px. Events flow
+                    // through the same ring the IRQ1 handler uses; the
+                    // compositor fully recomposes after each event.
                     nebulosa_x86_64::keyboard::init();
-                    let fed = nebulosa_x86_64::keyboard::feed_synthetic(&[0x1E]);
-                    let mut kbd_focus_w1 = false;
+                    let bg = f.rgb(16, 24, 48);
+                    let fed = nebulosa_x86_64::keyboard::feed_synthetic(&[
+                        0x14, // T: focus toggles (w2 -> w1)
+                        0x1E, 0x1E, // A, A: drag left 16
+                        0x1F, 0x1F, // S, S: drag down 16
+                    ]);
                     while let Some(ev) = nebulosa_x86_64::keyboard::read_event() {
-                        if ev.kind == nebulosa_hal::input::KeyEventKind::Press {
-                            w1.focused = true;
-                            let mut w2i = w2;
-                            w2i.focused = false;
-                            draw_window(&mut f.surface(), &w1, &c);
-                            draw_window(&mut f.surface(), &w2i, &c);
-                            f.text("A", w1.x + 3, w1.y + 12, c.border);
-                            f.text("B", w2.x + 3, w2.y + 12, c.border);
-                            kbd_focus_w1 = f.read_pixel(45, 45) == c.focused_title
-                                && f.read_pixel(305, 125) == c.idle_title;
+                        if ev.kind != nebulosa_hal::input::KeyEventKind::Press {
+                            continue;
                         }
+                        match ev.code {
+                            nebulosa_hal::input::KeyCode::T => {
+                                w1.focused = !w1.focused;
+                                w2.focused = !w1.focused;
+                            }
+                            nebulosa_hal::input::KeyCode::A => {
+                                if w1.focused {
+                                    w1.x = w1.x.saturating_sub(8);
+                                } else {
+                                    w2.x = w2.x.saturating_sub(8);
+                                }
+                            }
+                            nebulosa_hal::input::KeyCode::D => {
+                                if w1.focused {
+                                    w1.x += 8;
+                                } else {
+                                    w2.x += 8;
+                                }
+                            }
+                            nebulosa_hal::input::KeyCode::W => {
+                                if w1.focused {
+                                    w1.y = w1.y.saturating_sub(8);
+                                } else {
+                                    w2.y = w2.y.saturating_sub(8);
+                                }
+                            }
+                            nebulosa_hal::input::KeyCode::S => {
+                                if w1.focused {
+                                    w1.y += 8;
+                                } else {
+                                    w2.y += 8;
+                                }
+                            }
+                            _ => {}
+                        }
+                        f.clear(bg);
+                        draw_window(&mut f.surface(), &w1, &c);
+                        draw_window(&mut f.surface(), &w2, &c);
+                        f.text("A", w1.x + 3, w1.y + 12, c.border);
+                        f.text("B", w2.x + 3, w2.y + 12, c.border);
                     }
-                    if fed != 1 || !kbd_focus_w1 {
-                        let _ = writeln!(
-                            port,
-                            "[win] FAIL: keyboard focus (fed={fed} kbd_focus_w1={kbd_focus_w1})"
-                        );
+                    // Verify the drag: w1 focused at (24, 56) after
+                    // T+A,A+S,S (left 16, down 16); its old spot is
+                    // background; w2 idle and unmoved.
+                    let ok3 = f.read_pixel(29, 61) == c.focused_title
+                        && f.read_pixel(305, 125) == c.idle_title
+                        && f.read_pixel(45, 45) == bg;
+                    if fed != 5 || !ok3 {
+                        let _ = writeln!(port, "[win] FAIL: drag (fed={fed} moved={ok3})");
                         nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
                     }
-                    let _ = writeln!(port, "[win] keyboard focus verified ('A' press -> w1)");
+                    let _ = writeln!(
+                        port,
+                        "[win] drag verified: w1 focused at (24, 56) after T + A,A + S,S"
+                    );
                 }
                 Some(None) => {
                     let _ = writeln!(port, "[win] framebuffer bpp != 32 (skipping)");
