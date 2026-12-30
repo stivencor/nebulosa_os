@@ -105,14 +105,16 @@ fn stage() {
 
 /// Writes one byte to the VMMDev/QEMU debug log ports; shows up in the
 /// hypervisor log ("VMMDev: Guest Log:") even when serial and framebuffer
-/// are unusable (NBL-70 VirtualBox debugging).
+/// are unusable (NBL-70 VirtualBox debugging). x86_64 only: the callers are
+/// in the x86_64 boot path.
+#[cfg(target_arch = "x86_64")]
 fn trace_byte(c: u8) {
-    #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!("out dx, al", in("dx") 0x504u16, in("al") c);
         core::arch::asm!("out dx, al", in("dx") 0x402u16, in("al") c);
     }
 }
+#[cfg(target_arch = "x86_64")]
 fn trace(s: &str) {
     for b in s.bytes() {
         trace_byte(b);
