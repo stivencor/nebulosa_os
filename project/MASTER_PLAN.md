@@ -1,6 +1,6 @@
 # Plan maestro — Nebulosa OS
 
-**Fecha:** 2026-12-26 - **Fase actual:** 17 (Integracion y optimizacion - segun roadmap; epica por crear; fases 2-16 cerradas, evidencia en Jira y CHANGELOG)
+**Fecha:** 2026-12-26 - **Fase actual:** 18 (Instalacion y distribucion - segun roadmap; epica por crear; fases 2-17 cerradas, evidencia en Jira y CHANGELOG)
 **Orquestación:** OpenCode (ECC como metodología) · **PM:** Jira · **Código:** GitHub
 
 ## 1. Misión y alcance
@@ -96,5 +96,5 @@ Fase 0 (documentación y planificación) **completa en el repo** tras el commit 
 - **Fases cerradas (evidencia en Jira + PRs fusionados):** Fases 2-11. Fase 6 procesos y multitarea (NBL-24); Fase 7 x86_64 (NBL-29: LAPIC NBL-31, GOP NBL-32); Fase 8 aarch64 (NBL-30: PL011 NBL-33, ramfb NBL-34); Fase 9 HAL y drivers (NBL-35: teclado NBL-36, traits NBL-37, AHCI NBL-38); Fase 10 filesystem (NBL-39: VFS+ramfs NBL-40, FAT32 fuzz NBL-41); Fase 11 servicios e IPC (NBL-42: syscalls v1 NBL-43, endpoints NBL-44, fs sobre IPC NBL-45, multi-proceso cooperativo NBL-46).
 - **Nivel de evidencia alcanzado: 4 — Boot en QEMU** en ambas arquitecturas (smoke suite verde en CI por PR). Hardware real: sin probar (niveles 5).
 - **Hallazgos de plataforma documentados en ADRs:** ADR-0002 (Limine), ADR-0008 (toolchain/QEMU/CI), ADR-0009 (frames de excepción AArch64 autónomos; QEMU TCG fuerza M=EL1h).
-- **Fase en curso:** Fase 17 - Integracion y optimizacion (end-to-end, rendimiento basico, regresion completa; epica por crear).
+- **Fase en curso:** Fase 18 - Instalacion y distribucion (imagen instalable, instalador documentado, release 1.0.0; epica por crear).
 - **Nota:** las secciones 3-9 de este documento son el snapshot de Fase 0 (2026-12-17); el estado vivo vive en Jira (fuente de verdad de tareas) y el CHANGELOG.
