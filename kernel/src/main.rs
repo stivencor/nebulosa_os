@@ -1850,7 +1850,7 @@ fn kernel_main<W: Write>(port: &mut W) {
             if let Some(info) = framebuffer {
                 let aligned = info.base.0 & !0xFFF;
                 let sub = info.base.0 - aligned;
-                let pages = ((sub + info.stride_bytes() * info.height as u64) + 4095) / 4096;
+                let pages = (sub + info.stride_bytes() * info.height as u64).div_ceil(4096);
                 let mut map_fail = false;
                 for i in 0..pages {
                     // SAFETY: the GOP framebuffer is physically contiguous in
@@ -1926,7 +1926,6 @@ fn kernel_main<W: Write>(port: &mut W) {
 mod arch {
     use super::kernel_main;
     use core::fmt::Write;
-    use nebulosa_x86_64::vga;
     use nebulosa_x86_64::{exit_qemu, interrupts, serial, QemuExitCode};
 
     /// This function is called on panic (x86_64 build).
@@ -1942,8 +1941,8 @@ mod arch {
         // marker), the panic line as digit blocks, then the column.
         nebulosa_x86_64::vga::fb_bars(99);
         if let Some(loc) = info.location() {
-            nebulosa_x86_64::vga::fb_digit_bars(loc.line() as u32, 64);
-            nebulosa_x86_64::vga::fb_digit_bars(loc.column() as u32, 128);
+            nebulosa_x86_64::vga::fb_digit_bars(loc.line(), 64);
+            nebulosa_x86_64::vga::fb_digit_bars(loc.column(), 128);
         }
         loop {
             core::hint::spin_loop();
@@ -1961,7 +1960,7 @@ mod arch {
             .response()
             .and_then(|r| r.framebuffers().first().copied())
         {
-            nebulosa_x86_64::vga::set_fb(fb.address() as u64, fb.pitch as u64, fb.bpp as u8);
+            nebulosa_x86_64::vga::set_fb(fb.address() as u64, fb.pitch as _, fb.bpp as u8);
             nebulosa_x86_64::vga::fb_bars(1);
             super::trace("N70: fb console set");
         }
