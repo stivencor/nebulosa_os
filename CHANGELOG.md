@@ -5,6 +5,15 @@ Versionado: [SemVer](https://semver.org/lang/es/) — ver `project/RELEASE_POLIC
 
 ## [Unreleased]
 
+## 0.9.0-rc.1 — 2026-12-29
+
+Release candidato según project/RELEASE_POLICY.md (prerelease: la puerta de 1.0.0 estable exige hardware real documentado o excepción aprobada — pendiente). Niveles de soporte: x86_64 **Beta** (suite completa en QEMU), aarch64 **Beta** (smokes + preemption en QEMU).
+
+- Fase 18 (NBL-69): esta distribución — imágenes .iso híbridas BIOS+UEFI (Limine) para x86_64 y aarch64, verificadas por boot en QEMU, publicadas con checksums SHA256.
+- Fases 2-17 consolidadas: boot Limine, HAL traits, interrupciones (APIC/IO-APIC/GIC), memoria, procesos y multitarea, x86_64 completo, aarch64 completo, HAL y drivers (teclado, AHCI), filesystem (VFS, ramfs, FAT32 con fuzz), servicios e IPC (syscalls, endpoints, fs sobre IPC), seguridad (W^X, SMEP/SMAP, contención de faults), escritorio (taskbar, ventanas, ratón, terminal), paridad de smokes.
+
+
+
 ### Añadido
 
 - Fase 0: auditoría de entorno, plan maestro, propuesta de arquitectura, roadmap
