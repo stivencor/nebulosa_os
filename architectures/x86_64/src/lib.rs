@@ -21,6 +21,7 @@ pub mod serial;
 pub mod storage;
 pub mod timer;
 pub mod userland;
+pub mod vga;
 
 use core::fmt::Write;
 pub use serial::serial;

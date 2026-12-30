@@ -51,6 +51,12 @@ fn main() {
         &limine_bin.join("limine-bios-cd.bin"),
         &iso_root.join("limine-bios-cd.bin"),
     );
+    // Stage 3: loaded from the boot filesystem by stage 2; without it Limine
+    // panics with "Stage 3 file not found" (root, /boot, /limine, /boot/limine).
+    copy(
+        &limine_bin.join("limine-bios.sys"),
+        &iso_root.join("limine-bios.sys"),
+    );
     copy(
         &limine_bin.join("limine-uefi-cd.bin"),
         &iso_root.join("limine-uefi-cd.bin"),

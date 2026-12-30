@@ -71,7 +71,6 @@ version = "0.1.0"
 dependencies = [
  "nebulosa-hal",
  "spin",
- "uart_16550",
  "x86_64",
 ]
 
@@ -94,15 +93,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
  "lock_api",
-]
-
-[[package]]
-name = "uart_16550"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1da273f7d8d9a37950980a0b75e680169c4cc47de6ed7dccf3749cbaf5976e2"
-dependencies = [
- "bitflags",
 ]
 
 [[package]]
