@@ -126,7 +126,7 @@ fn kernel_main<W: Write>(port: &mut W) {
             "base revision not supported: {:?}",
             BASE_REVISION.actual_revision()
         );
-    stage();
+        stage();
     }
 
     let hhdm_offset = HHDM_REQ.response().map(|r| r.offset).unwrap_or(0);
@@ -192,7 +192,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                 "[boot] fb: {}x{} bpp={} fmt={:?} stride_px={}",
                 fb.width, fb.height, fb.bpp, fb.format, fb.stride_px
             );
-    stage();
+            stage();
         }
         None => {
             let _ = writeln!(port, "[boot] no framebuffer");
@@ -315,7 +315,7 @@ fn kernel_main<W: Write>(port: &mut W) {
             "[mem] AHCI frames reserved: {:#x} {:#x} {:#x} {:#x}",
             f[0], f[1], f[2], f[3]
         );
-    stage();
+        stage();
     }
 
     // ---- [threads] NBL-22 smoke (x86_64): two kernel threads alternate
@@ -402,7 +402,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                     "[threads] done, alternations: a={} b={}",
                     ticks_a, ticks_b
                 );
-    stage();
+                stage();
             }
         }
     }
@@ -417,7 +417,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                 "[paging] OK: wrote and verified {:#x} at VA {:#x}",
                 value, va
             );
-    stage();
+            stage();
         }
         Err(e) => {
             nebulosa_x86_64::paging::log_error(port, &e);
@@ -446,7 +446,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                 port,
                 "[vaspace] aarch64 isolation smoke passed: TTBR0 switches kept both user spaces isolated"
             );
-    stage();
+            stage();
         }
         Err(e) => {
             let _ = writeln!(port, "[vaspace] FAIL: {e:?}");
@@ -576,7 +576,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                     port,
                     "[sched] aarch64 FAIL: no round-robin (counted {ca}/{cb})"
                 );
-    stage();
+                stage();
                 nebulosa_aarch64::exit(1);
             }
             // Isolation check: through each thread's own TTBR0, the scratch
@@ -595,7 +595,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                         port,
                         "[sched] aarch64 FAIL: thread {i} page = {got:#x}, want {want:#x}"
                     );
-    stage();
+                    stage();
                 }
             }
             // SAFETY: restoring the captured boot root.
@@ -607,7 +607,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                 port,
                 "[sched] aarch64 preemption smoke passed: both threads counted ({ca}/{cb} loops), preempts {pa}, per-thread TTBR0 isolation OK"
             );
-    stage();
+            stage();
         }
 
         // ---- [ramfs] NBL-67 parity (aarch64): the RamFs mounted as a
@@ -633,7 +633,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                 "[ramfs] aarch64 smoke passed: create/write/read ({} bytes)",
                 rn
             );
-    stage();
+            stage();
         }
 
         // ---- [fat32-ram] NBL-67 parity (aarch64): the FAT32 parser over an
@@ -699,7 +699,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                                 "[fat32] aarch64 smoke passed: HELLO.TXT read from the RAM image ({} bytes)",
                                 n
                             );
-    stage();
+                            stage();
                         }
                         other => {
                             let _ = writeln!(port, "[fat32] FAIL aarch64: {other:?}");
@@ -741,7 +741,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                             f.read_pixel(20, 20),
                             f.read_pixel(33, 32)
                         );
-    stage();
+                        stage();
                         nebulosa_aarch64::exit(1);
                     }
                     let _ = writeln!(
@@ -751,7 +751,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                         f.height(),
                         32
                     );
-    stage();
+                    stage();
                 }
                 Some(None) => {
                     let _ = writeln!(port, "[fb] framebuffer bpp != 32 (skipping)");
@@ -780,7 +780,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                 port,
                 "[traits] aarch64 trait smoke passed: {elapsed} ticks elapsed via &dyn"
             );
-    stage();
+            stage();
         }
 
         // ---- [user] NBL-23 smoke (aarch64): first EL0 process. The user        // ---- [user] NBL-23 smoke (aarch64): first EL0 process. The user
@@ -937,14 +937,14 @@ fn kernel_main<W: Write>(port: &mut W) {
                         port,
                         "[sched] FAIL: no round-robin (preempted a={a} b={b}, wakeups {wa}/{wb})"
                     );
-    stage();
+                    stage();
                     nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
                 }
                 let _ = writeln!(
                     port,
                     "[sched] preemption smoke passed: preempted a={a} b={b} (budget {PREEMPT_BUDGET}), wait_ticks wakeups a={wa} b={wb}"
                 );
-    stage();
+                stage();
             }
         }
 
@@ -1080,14 +1080,14 @@ fn kernel_main<W: Write>(port: &mut W) {
                         port,
                         "[vaspace] FAIL: isolation broken={broken} (reads ok a={ra} b={rb})"
                     );
-    stage();
+                    stage();
                     nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
                 }
                 let _ = writeln!(
                     port,
                     "[vaspace] isolation smoke passed: {preempts} preempts, both threads read their own value through VA {USER_VA:#x}"
                 );
-    stage();
+                stage();
             }
         }
 
@@ -1118,7 +1118,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                             f.read_pixel(20, 20),
                             f.read_pixel(33, 32)
                         );
-    stage();
+                        stage();
                         nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
                     }
                     // NBL-55: copy the first text cell 32 px right and verify
@@ -1136,7 +1136,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                         f.height(),
                         32
                     );
-    stage();
+                    stage();
                 }
                 Some(None) => {
                     let _ = writeln!(port, "[fb] framebuffer bpp != 32 (skipping)");
@@ -1213,7 +1213,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                             f.read_pixel(45, 45),
                             f.read_pixel(305, 125)
                         );
-    stage();
+                        stage();
                         let _ = writeln!(port, "[desktop] FAIL: initial compose");
                         nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
                     }
@@ -1273,7 +1273,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                         port,
                         "[desktop] smoke passed: taskbar + 3 windows + focus/drag verified"
                     );
-    stage();
+                    stage();
                     // NBL-62: mouse cursor - synthetic PS/2 packets through
                     // the same decode path the IRQ12 handler uses. The cursor
                     // (4x4 square) is drawn last by the compositor.
@@ -1300,14 +1300,14 @@ fn kernel_main<W: Write>(port: &mut W) {
                             f.read_pixel(mx, my),
                             c.bg
                         );
-    stage();
+                        stage();
                         nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
                     }
                     let _ = writeln!(
                         port,
                         "[desktop] mouse verified: cursor at ({mx2},{my2}) after saturating move"
                     );
-    stage();
+                    stage();
                     // NBL-63: terminal v1 - 5 one-glyph lines, 3 visible,
                     // rendered in w1's body (w1 is at (24, 56) after the
                     // drag; body starts at y+9). Scroll verified by
@@ -1334,7 +1334,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                         port,
                         "[term] terminal smoke passed: 5 lines, 3 visible, scroll saturated"
                     );
-    stage();
+                    stage();
                 }
                 Some(None) => {
                     let _ = writeln!(port, "[desktop] framebuffer bpp != 32 (skipping)");
@@ -1376,14 +1376,14 @@ fn kernel_main<W: Write>(port: &mut W) {
                     "[kbd] FAIL: fed={fed} chars={chars} {:?} releases={releases}",
                     &text[..chars]
                 );
-    stage();
+                stage();
                 nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
             }
             let _ = writeln!(
                 port,
                 "[kbd] keyboard smoke passed: ' a' decoded (fed={fed}, releases={releases}), IRQ1 routed via IO-APIC"
             );
-    stage();
+            stage();
         }
 
         // ---- [traits] NBL-37: HAL traits consumed arch-agnostically.
@@ -1396,7 +1396,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                 port,
                 "[traits] x86_64 trait smoke passed: {elapsed} ticks elapsed via &dyn"
             );
-    stage();
+            stage();
         }
 
         // ---- [user] NBL-23 smoke (x86_64): first userspace process. The        // ---- [storage] NBL-38 smoke (x86_64): AHCI read-only — read LBA 0
@@ -1448,14 +1448,14 @@ fn kernel_main<W: Write>(port: &mut W) {
                     "[storage] FAIL: boot signature {:#x}{:#x}",
                     buf[511], buf[510]
                 );
-    stage();
+                stage();
                 nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
             }
             let _ = writeln!(
                 port,
                 "[storage] storage smoke passed: AHCI read LBA 0 verified (FAT32 sig 55 AA, ata port {ata})"
             );
-    stage();
+            stage();
         }
 
         // ---- [ramfs] NBL-40 smoke (x86_64): the RamFs mounted as a static
@@ -1479,7 +1479,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                     "[ramfs] FAIL: n={n} read={rn} count={}",
                     fs.file_count()
                 );
-    stage();
+                stage();
                 nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
             }
             let _ = writeln!(
@@ -1489,7 +1489,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                 rn,
                 fs.file_count()
             );
-    stage();
+            stage();
             // NBL-45: register the ramfs as the IPC fs service's backend.
             nebulosa_x86_64::userland::set_fs_service(|name, buf| {
                 // SAFETY: static mut, single-core boot; registered once
@@ -1547,7 +1547,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                 n,
                 fs.file_count()
             );
-    stage();
+            stage();
         }
 
         // ---- [procs] NBL-46 smoke (x86_64): two ring-3 processes with
@@ -1841,7 +1841,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                 port,
                 "[procs] W^X verified: code RX, data RW+NX (all processes)"
             );
-    stage();
+            stage();
             // NBL-54: map the GOP framebuffer into A's address space at
             // USER_FB_VA (RW, NX, user). The fb base is aligned down to 4K
             // (some firmwares hand out unaligned bases) and the user VA is
@@ -1874,7 +1874,10 @@ fn kernel_main<W: Write>(port: &mut W) {
                 if map_fail {
                     let _ = writeln!(port, "[procs] fb mapping incomplete (skipping probe)");
                 } else {
-                    let _ = writeln!(port, "[procs] fb mapped: {pages} pages, base {aligned:#x}, sub {sub:#x}");
+                    let _ = writeln!(
+                        port,
+                        "[procs] fb mapped: {pages} pages, base {aligned:#x}, sub {sub:#x}"
+                    );
                     let _ = writeln!(port, "[procs] fb mapped");
                     nebulosa_x86_64::userland::set_fb_probe(
                         info.base.0,
@@ -1894,7 +1897,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                     port,
                     "[fbu] fb mapped in ring 3: {pages} pages at {USER_FB_VA:#x}"
                 );
-    stage();
+                stage();
             }
             nebulosa_x86_64::userland::ipc_init();
             let user = nebulosa_x86_64::userland::init();
