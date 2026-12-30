@@ -568,6 +568,108 @@ fn kernel_main<W: Write>(port: &mut W) {
             );
         }
 
+        // ---- [ramfs] NBL-67 parity (aarch64): the RamFs mounted as a
+        // static — create, write, read back (pure logic, no hardware).
+        #[cfg(target_arch = "aarch64")]
+        {
+            use nebulosa_fs::Filesystem;
+            static mut FS: nebulosa_fs::RamFs = nebulosa_fs::RamFs::new();
+            // SAFETY: static mut, single-core boot smoke.
+            let fs = unsafe { core::ptr::addr_of_mut!(FS).as_mut().expect("fs") };
+            fs.create("hello.txt").expect("ramfs create");
+            let n = fs
+                .write("hello.txt", b"NEBULOSA-RAMFS")
+                .expect("ramfs write");
+            let mut buf = [0u8; 64];
+            let rn = fs.read("hello.txt", &mut buf).expect("ramfs read");
+            if rn != n || &buf[..rn] != b"NEBULOSA-RAMFS" {
+                let _ = writeln!(port, "[ramfs] FAIL aarch64");
+                nebulosa_aarch64::exit(1);
+            }
+            let _ = writeln!(
+                port,
+                "[ramfs] aarch64 smoke passed: create/write/read ({} bytes)",
+                rn
+            );
+        }
+
+        // ---- [fat32-ram] NBL-67 parity (aarch64): the FAT32 parser over an
+        // in-RAM image (the AHCI disk is x86_64-only in QEMU virt; the
+        // layout and decode path are identical).
+        #[cfg(target_arch = "aarch64")]
+        {
+            static mut IMG: [u8; 512 * 64] = [0; 512 * 64];
+            struct RamBlock;
+            impl nebulosa_fs::fat32::BlockRead for RamBlock {
+                fn read_sector(
+                    &mut self,
+                    lba: u32,
+                    buf: &mut [u8; 512],
+                ) -> Result<(), nebulosa_fs::FsError> {
+                    // SAFETY: statics, single-core boot smoke.
+                    unsafe {
+                        let img = &mut *core::ptr::addr_of_mut!(IMG);
+                        let off = lba as usize * 512;
+                        if off + 512 > img.len() {
+                            return Err(nebulosa_fs::FsError::InvalidImage);
+                        }
+                        buf.copy_from_slice(&img[off..off + 512]);
+                        Ok(())
+                    }
+                }
+            }
+            // Build a minimal FAT32 image (same layout as the x86_64
+            // harness's disk0.img): BPB, 2 FATs, root dir with HELLO.TXT.
+            // SAFETY: static mut, single-core boot smoke.
+            unsafe {
+                let img = core::ptr::addr_of_mut!(IMG).as_mut().expect("img");
+                img[510] = 0x55;
+                img[511] = 0xAA;
+                img[11..13].copy_from_slice(&[0x00, 0x02]); // bytes/sector
+                img[13] = 0x01; // secs/cluster
+                img[14..16].copy_from_slice(&[0x20, 0x00]); // reserved
+                img[16] = 0x02; // nfats
+                img[32..36].copy_from_slice(&64u32.to_le_bytes()); // total32
+                img[36..40].copy_from_slice(&4u32.to_le_bytes()); // fat size
+                img[44..48].copy_from_slice(&2u32.to_le_bytes()); // root cluster
+                for fat_lba in [32u32, 36u32] {
+                    let base = fat_lba as usize * 512;
+                    // EOC for clusters 2 (root) and 3 (data).
+                    img[base + 8..base + 12].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0x0F]);
+                    img[base + 12..base + 16].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0x0F]);
+                }
+                let root = 40 * 512;
+                img[root..root + 11].copy_from_slice(b"HELLO   TXT");
+                img[root + 11] = 0x20; // archive
+                img[root + 26..root + 28].copy_from_slice(&3u16.to_le_bytes()); // cluster lo
+                img[root + 28..root + 32].copy_from_slice(&9u32.to_le_bytes()); // size
+                let data = 41 * 512;
+                img[data..data + 9].copy_from_slice(b"NBL-FAT32");
+            }
+            match nebulosa_fs::fat32::Fat32::mount(RamBlock) {
+                Ok(mut fs) => {
+                    let mut buf = [0u8; 32];
+                    match fs.read_file("HELLO.TXT", &mut buf) {
+                        Ok(n) if &buf[..n] == b"NBL-FAT32" => {
+                            let _ = writeln!(
+                                port,
+                                "[fat32] aarch64 smoke passed: HELLO.TXT read from the RAM image ({} bytes)",
+                                n
+                            );
+                        }
+                        other => {
+                            let _ = writeln!(port, "[fat32] FAIL aarch64: {other:?}");
+                            nebulosa_aarch64::exit(1);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(port, "[fat32] FAIL aarch64 mount: {e:?}");
+                    nebulosa_aarch64::exit(1);
+                }
+            }
+        }
+
         // ---- [fb] NBL-34 smoke (aarch64): ramfb drawing + readback. Runs
         // before the user smoke (which ends the boot).
         {
