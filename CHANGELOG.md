@@ -5,6 +5,27 @@ Versionado: [SemVer](https://semver.org/lang/es/) — ver `project/RELEASE_POLIC
 
 ## [Unreleased]
 
+### NBL-62/NBL-70 — diagnóstico de boot y corrección de la distribución
+
+- **Corregido (crítico): las ISO publicadas no podían arrancar un kernel desde
+  CD.** `tools/boot/src/mkiso.rs` no copiaba `limine-bios.sys` (stage 3) al
+  raíz de la ISO: Limine 12.12.0 entra en panic "Stage 3 file not found"
+  antes de entregar el control. Ahora se copia; la ISO x86_64 arranca el
+  kernel desde CD verificado en QEMU/SeaBIOS (suite de smokes hasta
+  `[traits]`; `[storage]` falla solo si la máquina no tiene controlador
+  AHCI, p. ej. QEMU mínimo sin disco).
+- `serial` (x86_64): salida COM1 reescrita **no bloqueante** (sondeos LSR
+  acotados y descarte en stall). El crate `uart_16550` gira sin límite en
+  `init()`/`send_raw()` cuando la 16550 nunca reporta lista, lo que colgaba
+  el boot en silencio (VirtualBox con la UART ausente o estancada).
+- `vga` (x86_64): la consola de texto 0xB8000 se sustituye por diagnóstico
+  de **barras de píxeles sobre el framebuffer de Limine** (el HHDM de
+  Limine no mapea el hueco VGA no-RAM: escribir 0xB8000 provoca #PF). El
+  panic imprime payload y línea/columna como barras contables sin OCR.
+- Boot: marcadores de etapa (una barra `#` por línea de log completada) y
+  trazas por puertos VMMDev/QEMU debug (0x504/0x402) para depuración solo
+  en hipervisor.
+
 ## 0.9.0-rc.1 — 2026-12-29
 
 Release candidato según project/RELEASE_POLICY.md (prerelease: la puerta de 1.0.0 estable exige hardware real documentado o excepción aprobada — pendiente). Niveles de soporte: x86_64 **Beta** (suite completa en QEMU), aarch64 **Beta** (smokes + preemption en QEMU).
