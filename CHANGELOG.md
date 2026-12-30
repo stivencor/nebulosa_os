@@ -5,7 +5,19 @@ Versionado: [SemVer](https://semver.org/lang/es/) — ver `project/RELEASE_POLIC
 
 ## [Unreleased]
 
-### NBL-62/NBL-70 — diagnóstico de boot y corrección de la distribución
+## 0.9.0-rc.2 — 2026-12-30
+
+Re-release de corrección: **las ISO de rc.1 no podían arrancar el kernel
+desde CD** (faltaba `limine-bios.sys`, stage 3 de Limine). Tag rc.1
+eliminado y assets regenerados. Niveles de soporte sin cambios: x86_64
+**Beta**, aarch64 **Beta**.
+
+Evidencia: `SPIKE OK` en x86_64 y aarch64 desde la ISO (QEMU/TCG con UEFI,
+AHCI y disco de prueba FAT32); suite completa hasta `[ready]`. Boot BIOS
+desde CD verificado también. En CPU física vía WHPX la suite pasa con LA57
+enmascarado (ver riesgos en `docs/development/INSTALL-HARDWARE.md`).
+
+## 0.9.0-rc.1 — 2026-12-29
 
 - **Corregido (crítico): las ISO publicadas no podían arrancar un kernel desde
   CD.** `tools/boot/src/mkiso.rs` no copiaba `limine-bios.sys` (stage 3) al
