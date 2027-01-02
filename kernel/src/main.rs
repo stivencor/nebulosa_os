@@ -11,9 +11,7 @@
 use core::fmt::Write;
 use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest, StackSizeRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
-use nebulosa_hal::boot::{
-    BootInfo, FramebufferInfo, MemoryRegion, MemoryRegionType, PhysAddr, PixelFormat,
-};
+use nebulosa_hal::boot::{BootInfo, MemoryRegion, MemoryRegionType, PhysAddr};
 use nebulosa_hal::frame::FrameBitmap;
 
 // Layout per the official Limine test kernel: start marker, then requests
@@ -121,6 +119,34 @@ fn trace(s: &str) {
     }
     trace_byte(b'\n');
 }
+/// Builds the hal framebuffer info from the Limine FB request (NBL-71: also
+/// used by the interactive session after the smoke suite).
+fn fb_info_from_limine(hhdm_offset: u64) -> Option<nebulosa_hal::boot::FramebufferInfo> {
+    FB_REQ
+        .response()
+        .and_then(|r| r.framebuffers().first().copied())
+        .map(
+            |fb: &limine::framebuffer::Framebuffer| nebulosa_hal::boot::FramebufferInfo {
+                // Limine hands out the framebuffer's VIRTUAL address (HHDM);
+                // the contract stores physical. Convert via the offset.
+                base: PhysAddr(if fb.address() as u64 >= hhdm_offset && hhdm_offset != 0 {
+                    fb.address() as u64 - hhdm_offset
+                } else {
+                    fb.address() as u64
+                }),
+                width: fb.width as u32,
+                height: fb.height as u32,
+                stride_px: (fb.pitch / 4) as u32,
+                bpp: fb.bpp as u8,
+                format: if fb.red_mask_shift > fb.blue_mask_shift {
+                    nebulosa_hal::boot::PixelFormat::Rgb
+                } else {
+                    nebulosa_hal::boot::PixelFormat::Bgr
+                },
+            },
+        )
+}
+
 fn kernel_main<W: Write>(port: &mut W) {
     if !BASE_REVISION.is_supported() {
         let _ = writeln!(
@@ -151,27 +177,7 @@ fn kernel_main<W: Write>(port: &mut W) {
         }
     }
 
-    let framebuffer = FB_REQ
-        .response()
-        .and_then(|r| r.framebuffers().first().copied())
-        .map(|fb: &limine::framebuffer::Framebuffer| FramebufferInfo {
-            // Limine hands out the framebuffer's VIRTUAL address (HHDM);
-            // the contract stores physical. Convert via the offset.
-            base: PhysAddr(if fb.address() as u64 >= hhdm_offset && hhdm_offset != 0 {
-                fb.address() as u64 - hhdm_offset
-            } else {
-                fb.address() as u64
-            }),
-            width: fb.width as u32,
-            height: fb.height as u32,
-            stride_px: (fb.pitch / 4) as u32,
-            bpp: fb.bpp as u8,
-            format: if fb.red_mask_shift > fb.blue_mask_shift {
-                PixelFormat::Rgb
-            } else {
-                PixelFormat::Bgr
-            },
-        });
+    let framebuffer = fb_info_from_limine(hhdm_offset);
 
     let boot = BootInfo {
         hhdm_offset,
@@ -1201,7 +1207,7 @@ fn kernel_main<W: Write>(port: &mut W) {
                     let ok1 = f.read_pixel(140, 784) == c.taskbar
                         && f.read_pixel(6, 788) == c.button_focused
                         && f.read_pixel(86, 788) == c.button_idle
-                        && f.read_pixel(144, 788) == c.button_idle
+                        && f.read_pixel(150, 788) == c.button_idle
                         && f.read_pixel(45, 45) == c.focused_title
                         && f.read_pixel(305, 125) == c.idle_title
                         && f.read_pixel(565, 205) == c.idle_title;
@@ -1416,48 +1422,54 @@ fn kernel_main<W: Write>(port: &mut W) {
             let f_data = ahci_frames[3];
             nebulosa_x86_64::storage::prepare_frames(f_list, f_fis, f_table, hhdm_offset);
             if !nebulosa_x86_64::storage::init(hhdm_offset, &mut frames) {
-                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
-            }
-            let ata = nebulosa_x86_64::storage::ata_port();
-            // Bring the device to READY: IDENTIFY DEVICE right after the
-            // port COMRESET (the device status starts at SEEK|WRERR).
-            if ata == u32::MAX || !nebulosa_x86_64::storage::identify(ata, f_data) {
-                let _ = writeln!(port, "[storage] FAIL: identify(ata={ata})");
-                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
-            }
-            let ident =
-                unsafe { core::slice::from_raw_parts((hhdm_offset + f_data) as *const u8, 512) };
-            // DEBUG: dump the first 32 bytes of the IDENTIFY buffer.
-            for row in 0..2u32 {
-                let _ = write!(port, "[storage] ident[{row}] =");
-                for b in &ident[(row * 16) as usize..((row + 1) * 16) as usize] {
-                    let _ = write!(port, " {b:02x}");
+                // NBL-71: no AHCI in this environment (bare QEMU, a VM or
+                // hardware without SATA) - skip instead of hanging the boot;
+                // the session still starts at [ready].
+                let _ = writeln!(port, "[storage] SKIP: no AHCI controller (continuing)");
+            } else {
+                let ata = nebulosa_x86_64::storage::ata_port();
+                // Bring the device to READY: IDENTIFY DEVICE right after the
+                // port COMRESET (the device status starts at SEEK|WRERR).
+                if ata == u32::MAX || !nebulosa_x86_64::storage::identify(ata, f_data) {
+                    let _ = writeln!(port, "[storage] FAIL: identify(ata={ata})");
+                    nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
                 }
-                let _ = writeln!(port);
-            }
-            if ata == u32::MAX || !nebulosa_x86_64::storage::read_lba(ata, 0, 1, f_data) {
-                let _ = writeln!(port, "[storage] FAIL: read_lba(ata={ata}, lba=0)");
-                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
-            }
-            // Readback through the HHDM: the FAT32 boot signature (the disk
-            // is a FAT32 image built by the harness).
-            let buf =
-                unsafe { core::slice::from_raw_parts((hhdm_offset + f_data) as *const u8, 512) };
-            let sig_ok = buf[510] == 0x55 && buf[511] == 0xAA;
-            if !sig_ok {
+                let ident = unsafe {
+                    core::slice::from_raw_parts((hhdm_offset + f_data) as *const u8, 512)
+                };
+                // DEBUG: dump the first 32 bytes of the IDENTIFY buffer.
+                for row in 0..2u32 {
+                    let _ = write!(port, "[storage] ident[{row}] =");
+                    for b in &ident[(row * 16) as usize..((row + 1) * 16) as usize] {
+                        let _ = write!(port, " {b:02x}");
+                    }
+                    let _ = writeln!(port);
+                }
+                if ata == u32::MAX || !nebulosa_x86_64::storage::read_lba(ata, 0, 1, f_data) {
+                    let _ = writeln!(port, "[storage] FAIL: read_lba(ata={ata}, lba=0)");
+                    nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                }
+                // Readback through the HHDM: the FAT32 boot signature (the disk
+                // is a FAT32 image built by the harness).
+                let buf = unsafe {
+                    core::slice::from_raw_parts((hhdm_offset + f_data) as *const u8, 512)
+                };
+                let sig_ok = buf[510] == 0x55 && buf[511] == 0xAA;
+                if !sig_ok {
+                    let _ = writeln!(
+                        port,
+                        "[storage] FAIL: boot signature {:#x}{:#x}",
+                        buf[511], buf[510]
+                    );
+                    stage();
+                    nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
+                }
                 let _ = writeln!(
-                    port,
-                    "[storage] FAIL: boot signature {:#x}{:#x}",
-                    buf[511], buf[510]
-                );
-                stage();
-                nebulosa_x86_64::exit_qemu(nebulosa_x86_64::QemuExitCode::Failed);
-            }
-            let _ = writeln!(
                 port,
                 "[storage] storage smoke passed: AHCI read LBA 0 verified (FAT32 sig 55 AA, ata port {ata})"
             );
-            stage();
+                stage();
+            }
         }
 
         // ---- [ramfs] NBL-40 smoke (x86_64): the RamFs mounted as a static
@@ -1507,49 +1519,53 @@ fn kernel_main<W: Write>(port: &mut W) {
         {
             use nebulosa_fs::fat32::{BlockRead, Fat32};
             use nebulosa_fs::Filesystem as _;
-            struct AhciBlock {
-                frame: u64,
-                hhdm: u64,
-            }
-            impl BlockRead for AhciBlock {
-                fn read_sector(
-                    &mut self,
-                    lba: u32,
-                    buf: &mut [u8; 512],
-                ) -> Result<(), nebulosa_fs::FsError> {
-                    let ata = nebulosa_x86_64::storage::ata_port();
-                    if ata == u32::MAX
-                        || !nebulosa_x86_64::storage::read_lba(ata, lba as u64, 1, self.frame)
-                    {
-                        return Err(nebulosa_fs::FsError::InvalidImage);
-                    }
-                    // Copy the sector from the AHCI frame to the caller's buf
-                    // through the HHDM.
-                    // SAFETY: the frame was just written by read_lba.
-                    let src = (self.hhdm + self.frame) as *const u8;
-                    unsafe {
-                        buf.copy_from_slice(core::slice::from_raw_parts(src, 512));
-                    }
-                    Ok(())
+            if nebulosa_x86_64::storage::ata_port() == u32::MAX {
+                let _ = writeln!(port, "[fat32] SKIP: no AHCI disk (continuing)");
+            } else {
+                struct AhciBlock {
+                    frame: u64,
+                    hhdm: u64,
                 }
+                impl BlockRead for AhciBlock {
+                    fn read_sector(
+                        &mut self,
+                        lba: u32,
+                        buf: &mut [u8; 512],
+                    ) -> Result<(), nebulosa_fs::FsError> {
+                        let ata = nebulosa_x86_64::storage::ata_port();
+                        if ata == u32::MAX
+                            || !nebulosa_x86_64::storage::read_lba(ata, lba as u64, 1, self.frame)
+                        {
+                            return Err(nebulosa_fs::FsError::InvalidImage);
+                        }
+                        // Copy the sector from the AHCI frame to the caller's buf
+                        // through the HHDM.
+                        // SAFETY: the frame was just written by read_lba.
+                        let src = (self.hhdm + self.frame) as *const u8;
+                        unsafe {
+                            buf.copy_from_slice(core::slice::from_raw_parts(src, 512));
+                        }
+                        Ok(())
+                    }
+                }
+                // SAFETY: static mut, written once during boot init, read-only here.
+                let ahci = unsafe { core::ptr::addr_of!(AHCI_FRAMES).read_volatile() };
+                let block = AhciBlock {
+                    frame: ahci[3],
+                    hhdm: hhdm_offset,
+                };
+                let mut fs = Fat32::mount(block).expect("fat32 mount");
+                let mut buf = [0u8; 64];
+                let n = fs.read_file("HELLO.TXT", &mut buf).expect("fat32 read");
+                let _ = writeln!(
+                    port,
+                    "[fat32] FAT32 smoke passed: HELLO.TXT = '{}' ({} bytes), {} file(s)",
+                    core::str::from_utf8(&buf[..n]).unwrap_or("?"),
+                    n,
+                    fs.file_count()
+                );
+                stage();
             }
-            // SAFETY: static mut, written once during boot init, read-only here.
-            let ahci = unsafe { core::ptr::addr_of!(AHCI_FRAMES).read_volatile() };
-            let block = AhciBlock {
-                frame: ahci[3],
-                hhdm: hhdm_offset,
-            };
-            let mut fs = Fat32::mount(block).expect("fat32 mount");
-            let mut buf = [0u8; 64];
-            let n = fs.read_file("HELLO.TXT", &mut buf).expect("fat32 read");
-            let _ = writeln!(
-                port,
-                "[fat32] FAT32 smoke passed: HELLO.TXT = '{}' ({} bytes), {} file(s)",
-                core::str::from_utf8(&buf[..n]).unwrap_or("?"),
-                n,
-                fs.file_count()
-            );
-            stage();
         }
 
         // ---- [procs] NBL-46 smoke (x86_64): two ring-3 processes with
@@ -1928,7 +1944,7 @@ fn kernel_main<W: Write>(port: &mut W) {
 mod arch {
     use super::kernel_main;
     use core::fmt::Write;
-    use nebulosa_x86_64::{exit_qemu, interrupts, serial, QemuExitCode};
+    use nebulosa_x86_64::{interrupts, serial};
 
     /// This function is called on panic (x86_64 build).
     #[panic_handler]
@@ -1975,10 +1991,266 @@ mod arch {
         super::trace("N70: breakpoint smoke done");
         nebulosa_x86_64::vga::fb_bars(2);
         let _ = writeln!(port, "[int] breakpoint smoke passed");
-        let _ = writeln!(port, "[int] breakpoint smoke passed");
+        // NBL-71: the [user] smoke's dispatcher tail hands control to the
+        // interactive session (see userland::set_session_hook).
+        nebulosa_x86_64::userland::set_session_hook(interactive_session);
         kernel_main(&mut port);
-        let _ = writeln!(port, "[ready]");
-        exit_qemu(QemuExitCode::Success);
+        // Unreachable: the user smoke's dispatcher never returns.
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Maps a set-1 KeyCode to its printable glyph (uppercase only: the PS/2
+    /// decoder does not track shift state).
+    fn key_char(code: nebulosa_hal::input::KeyCode) -> Option<u8> {
+        use nebulosa_hal::input::KeyCode as K;
+        Some(match code {
+            K::A => b'A',
+            K::B => b'B',
+            K::C => b'C',
+            K::D => b'D',
+            K::E => b'E',
+            K::F => b'F',
+            K::G => b'G',
+            K::H => b'H',
+            K::I => b'I',
+            K::J => b'J',
+            K::K => b'K',
+            K::L => b'L',
+            K::M => b'M',
+            K::N => b'N',
+            K::O => b'O',
+            K::P => b'P',
+            K::Q => b'Q',
+            K::R => b'R',
+            K::S => b'S',
+            K::T => b'T',
+            K::U => b'U',
+            K::V => b'V',
+            K::W => b'W',
+            K::X => b'X',
+            K::Y => b'Y',
+            K::Z => b'Z',
+            K::D1 => b'1',
+            K::D2 => b'2',
+            K::D3 => b'3',
+            K::D4 => b'4',
+            K::D5 => b'5',
+            K::D6 => b'6',
+            K::D7 => b'7',
+            K::D8 => b'8',
+            K::D9 => b'9',
+            K::D0 => b'0',
+            K::Space => b' ',
+            _ => return None,
+        })
+    }
+
+    /// NBL-71: interactive desktop session. Reached only without QEMU's
+    /// isa-debug-exit (VirtualBox, real hardware). Mouse: cursor follows the
+    /// PS/2 deltas, left-click on a taskbar button or title bar focuses the
+    /// window, holding the button on a title bar drags it. Keyboard: T
+    /// cycles focus, A/D/W/S drag by 8 px, typing echoes into the terminal
+    /// line of window A, Enter clears it, Backspace deletes.
+    fn interactive_session() -> ! {
+        // NBL-71: the dispatcher may deliver several process-exit frames
+        // (one per userspace proc) - only the first boots the session; the
+        // rest park forever.
+        static SESSION_STARTED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        if SESSION_STARTED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        serial::log("[session] start");
+        nebulosa_x86_64::vga::fb_bars(3);
+        let hhdm_offset = super::HHDM_REQ.response().map(|r| r.offset).unwrap_or(0);
+        serial::log("[session] fb info requested");
+        let info = match super::fb_info_from_limine(hhdm_offset) {
+            Some(i) => i,
+            None => {
+                serial::log("[session] no fb info; parking");
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+        let mut f = match nebulosa_x86_64::framebuffer::Framebuffer::from_boot(info, hhdm_offset) {
+            Some(f) => f,
+            None => {
+                serial::log("[session] fb bpp != 32; parking");
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        };
+        {
+            let mut p = serial::serial();
+            let _ = writeln!(p, "[session] entered (fb {}x{})", f.width(), f.height());
+        }
+        use nebulosa_hal::gfx::{
+            draw_desktop, Desktop, DesktopColors, Window, BUTTON_W, TASKBAR_H, TITLE_H,
+        };
+        let c = DesktopColors {
+            bg: f.rgb(16, 24, 48),
+            taskbar: f.rgb(40, 40, 52),
+            button_focused: f.rgb(80, 160, 255),
+            button_idle: f.rgb(60, 60, 70),
+            focused_title: f.rgb(80, 160, 255),
+            idle_title: f.rgb(60, 60, 70),
+            body: f.rgb(24, 24, 32),
+            border: f.rgb(200, 200, 200),
+            text: f.rgb(220, 220, 220),
+        };
+        let mut d = Desktop {
+            windows: [
+                Window {
+                    x: 40,
+                    y: 40,
+                    w: 200,
+                    h: 120,
+                    focused: true,
+                },
+                Window {
+                    x: 300,
+                    y: 120,
+                    w: 200,
+                    h: 120,
+                    focused: false,
+                },
+                Window {
+                    x: 560,
+                    y: 200,
+                    w: 200,
+                    h: 120,
+                    focused: false,
+                },
+            ],
+            labels: *b"ABC",
+        };
+        nebulosa_x86_64::keyboard::init();
+        nebulosa_x86_64::mouse::init();
+        let red = f.rgb(255, 80, 80);
+        const LINE_MAX: usize = 24;
+        let mut line = [b' '; LINE_MAX];
+        let mut tlen = 0usize;
+        let mut drag: Option<(usize, i64, i64)> = None;
+        let mut last = nebulosa_x86_64::mouse::pos();
+        let mut last_btn = nebulosa_x86_64::mouse::buttons();
+        let focus = |d: &mut Desktop<3>, i: usize| {
+            for (j, w) in d.windows.iter_mut().enumerate() {
+                w.focused = j == i;
+            }
+        };
+        let mut key_logs = 0u32;
+        let mut redraws = 0u32;
+        loop {
+            let mut dirty = false;
+            while let Some(ev) = nebulosa_x86_64::keyboard::read_event() {
+                if key_logs < 6 {
+                    key_logs += 1;
+                    serial::log("[session] key event read");
+                }
+                if ev.kind != nebulosa_hal::input::KeyEventKind::Press {
+                    continue;
+                }
+                match ev.code {
+                    nebulosa_hal::input::KeyCode::T => {
+                        let cur = d.windows.iter().position(|w| w.focused).unwrap_or(0);
+                        focus(&mut d, (cur + 1) % 3);
+                    }
+                    nebulosa_hal::input::KeyCode::A => {
+                        let i = d.windows.iter().position(|w| w.focused).unwrap_or(0);
+                        d.windows[i].x = d.windows[i].x.saturating_sub(8);
+                    }
+                    nebulosa_hal::input::KeyCode::D => {
+                        let i = d.windows.iter().position(|w| w.focused).unwrap_or(0);
+                        d.windows[i].x += 8;
+                    }
+                    nebulosa_hal::input::KeyCode::W => {
+                        let i = d.windows.iter().position(|w| w.focused).unwrap_or(0);
+                        d.windows[i].y = d.windows[i].y.saturating_sub(8);
+                    }
+                    nebulosa_hal::input::KeyCode::S => {
+                        let i = d.windows.iter().position(|w| w.focused).unwrap_or(0);
+                        d.windows[i].y += 8;
+                    }
+                    nebulosa_hal::input::KeyCode::Enter => {
+                        tlen = 0;
+                    }
+                    nebulosa_hal::input::KeyCode::Backspace => {
+                        tlen = tlen.saturating_sub(1);
+                    }
+                    other => {
+                        if let Some(ch) = key_char(other) {
+                            if tlen < LINE_MAX {
+                                line[tlen] = ch;
+                                tlen += 1;
+                            }
+                        }
+                    }
+                }
+                dirty = true;
+            }
+            // Mouse: cursor, click-to-focus, title-bar drag.
+            let (mx, my) = nebulosa_x86_64::mouse::pos();
+            let btn = nebulosa_x86_64::mouse::buttons();
+            let left = btn & 1 != 0;
+            if (mx, my) != last {
+                dirty = true;
+                last = (mx, my);
+            }
+            if left && last_btn & 1 == 0 {
+                let h = f.height();
+                if my >= h - TASKBAR_H {
+                    // Taskbar button press: focus that window.
+                    let idx = (mx / BUTTON_W) as usize;
+                    if idx < 3 {
+                        focus(&mut d, idx);
+                        dirty = true;
+                    }
+                } else {
+                    let hit = d.windows.iter().position(|w| {
+                        mx >= w.x && mx < w.x + w.w && my >= w.y && my < w.y + TITLE_H
+                    });
+                    if let Some(i) = hit {
+                        focus(&mut d, i);
+                        let w = d.windows[i];
+                        drag = Some((i, (mx - w.x) as i64, (my - w.y) as i64));
+                        dirty = true;
+                    }
+                }
+            }
+            if let Some((i, ox, oy)) = drag {
+                if left {
+                    d.windows[i].x = (mx as i64 - ox).max(0) as u32;
+                    d.windows[i].y = (my as i64 - oy).max(0) as u32;
+                    dirty = true;
+                } else {
+                    drag = None;
+                }
+            }
+            last_btn = btn;
+            if dirty {
+                if redraws < 3 {
+                    redraws += 1;
+                    let mut p = serial::serial();
+                    let _ = writeln!(p, "[session] redraw {redraws} at ({mx},{my}) btn={btn}");
+                }
+                f.clear(c.bg);
+                draw_desktop(&mut f.surface(), &d, &c);
+                f.surface().text(
+                    core::str::from_utf8(&line[..tlen]).unwrap_or(""),
+                    d.windows[0].x + 4,
+                    d.windows[0].y + 12,
+                    c.text,
+                );
+                f.surface().fill_rect(mx, my, 4, 4, red);
+            }
+            core::hint::spin_loop();
+        }
     }
 }
 

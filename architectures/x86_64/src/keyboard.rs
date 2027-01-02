@@ -53,11 +53,20 @@ pub(super) fn irq_handler() {
         let mut status: Port<u8> = Port::new(PS2_STATUS);
         if status.read() & 1 != 0 {
             let mut data: Port<u8> = Port::new(PS2_DATA);
-            handle_byte(data.read());
+            let b = data.read();
+            // NBL-71: bounded trace of the first REAL IRQ bytes (the
+            // delivery path was only ever smoke-tested synthetically).
+            if IRQ_LOGS < 3 {
+                IRQ_LOGS += 1;
+                crate::serial::log("[kbd-irq] real byte");
+            }
+            handle_byte(b);
         }
         crate::apic::eoi(); // the IRQ arrived through the LAPIC
     }
 }
+
+static mut IRQ_LOGS: u32 = 0;
 
 /// Decodes one raw byte and buffers the event, if any. Also used by the
 /// smoke with synthetic scancodes.
