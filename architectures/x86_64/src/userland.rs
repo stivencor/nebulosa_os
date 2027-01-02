@@ -677,6 +677,17 @@ extern "C" fn syscall_dispatch(regs: &mut SyscallRegs) {
     }
 }
 
+/// NBL-71: post-smoke continuation. CI/mkiso polls `[ready]` on serial and
+/// terminates QEMU itself; without the isa-debug-exit device (VirtualBox,
+/// real hardware) writing 0xf4 freezes the vCPU (FDC DMA port), so the
+/// kernel registers this hook and boots into the interactive session here.
+static mut SESSION_HOOK: Option<fn() -> !> = None;
+
+pub fn set_session_hook(f: fn() -> !) {
+    // SAFETY: static mut, single-core boot, called before userspace exists.
+    unsafe { core::ptr::addr_of_mut!(SESSION_HOOK).write(Some(f)) };
+}
+
 /// Kernel-side tail of the user smoke: reached only via the rewritten frame.
 extern "Rust" fn user_smoke_after() {
     // SAFETY: statics, single-core; the boot space was registered in
@@ -688,7 +699,11 @@ extern "Rust" fn user_smoke_after() {
     }
     serial::log("[user] kernel regained control after userspace round-trips");
     serial::log("[ready]");
-    crate::exit_qemu(crate::QemuExitCode::Success);
+    // SAFETY: static mut, registered once during boot init.
+    match unsafe { *core::ptr::addr_of!(SESSION_HOOK) } {
+        Some(f) => f(),
+        None => crate::exit_qemu(crate::QemuExitCode::Success),
+    }
 }
 
 core::arch::global_asm!(

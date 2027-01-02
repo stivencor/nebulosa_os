@@ -36,8 +36,10 @@ pub enum QemuExitCode {
 }
 
 pub fn exit_qemu(exit_code: QemuExitCode) -> ! {
-    // SAFETY: writing to QEMU's isa-debug-exit port (0xf4) is the documented
-    // deterministic shutdown mechanism for test kernels.
+    // SAFETY: QEMU's isa-debug-exit port (0xf4) is the documented
+    // deterministic shutdown mechanism for test kernels. NOTE: without the
+    // device attached (VirtualBox, real hardware) this write freezes the
+    // vCPU (0xf4 is the FDC DMA port) - never call it outside CI harnesses.
     unsafe {
         let mut port = x86_64::instructions::port::Port::new(0xf4);
         port.write(exit_code as u32);
